@@ -1,0 +1,17 @@
+/**
+ * 真机日志：uni 的 console.log 在安卓 release 包里不进 logcat，
+ * 解析卡死时看不到任何中间状态，所以直接调 android.util.Log。
+ * 鸿蒙/iOS 编译时走普通 console.log（不依赖鸿蒙专用模块，避免运行时导入报错）。
+ */
+// #ifdef APP-ANDROID
+import Log from 'android.util.Log'
+// #endif
+
+export function dlog(message: string): void {
+  // #ifdef APP-ANDROID
+  Log.d('assetcollect', message)
+  // #endif
+  // #ifndef APP-ANDROID
+  console.log('[assetcollect] ' + message)
+  // #endif
+}

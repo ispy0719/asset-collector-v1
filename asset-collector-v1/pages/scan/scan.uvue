@@ -1,0 +1,412 @@
+<template>
+  <!-- 鸿蒙 App 是 VDOM 模式、页面本身不滚；最外层必须 scroll-view + 内联 flex:1。
+       取景层不能放在 scroll-view 里面：position:fixed 在滚动容器里量不到尺寸，
+       camera 组件拿到的宽高是 0，表现成「黑屏、相机不开」。 -->
+  <view class="page-root">
+  <scroll-view style="flex:1">
+  <view class="page">
+    <view class="card">
+      <text class="title">扫码采集</text>
+      <text class="hint">对准资产标签上的二维码。扫码只读取财政编号，不会联网。</text>
+      <button class="primary" @click="startScan">开始扫码</button>
+      <text class="hint">二维码破损时，可以在下面手动输入财政编号。</text>
+      <view class="manual">
+        <input class="manual-input" :value="manual" @input="onManualInput" placeholder="输入财政编号" />
+        <button class="secondary" @click="submitManual">查找</button>
+      </view>
+      <text v-if="message.length > 0" class="error">{{ message }}</text>
+    </view>
+
+    <view v-if="candidates.length > 0" class="card">
+      <text class="section warn">这个编号对应多行资产，请选择本次要采集的那一条</text>
+      <CandidateCard
+        v-for="row in candidates"
+        :key="row.importRow.toString()"
+        :row-number="row.importRow"
+        :asset-code="row.assetCode"
+        :name="row.name"
+        :department="row.department"
+        :location="row.location"
+        :model="row.model"
+        @select="openAsset"
+      />
+    </view>
+
+    <view v-if="outsideCode.length > 0" class="card">
+      <text class="section warn">清单里没有这个编号</text>
+      <text class="meta">编号：{{ outsideCode }}</text>
+      <text class="hint">如果这台资产确实存在，可以拍照登记为清单外资产，导出时会单独成表，不会污染原清单。</text>
+      <button class="primary" @click="captureOutside">拍照登记为清单外资产</button>
+    </view>
+  </view>
+
+  </scroll-view>
+
+  <!-- 取景层：camera 组件 mode="scanCode" 是 uni-app x 里唯一可用的扫码方案。
+       uni.scanCode 在安卓离线包里点了没反应（既不开相机也不回调 fail）。 -->
+  <view v-if="scanning" class="scan-layer">
+    <camera
+      class="scan-camera"
+      :resolution="'high'"
+      :mode="'scanCode'"
+      @scancode="onScanned"
+      @initdone="onCamInit"
+      @error="onCamError"
+      @stop="onCamStop"
+    />
+    <view class="scan-tip">
+      <text class="scan-tip-text">把二维码放进取景框，识别后自动返回</text>
+    </view>
+    <button class="scan-cancel" @click="stopScan">取消</button>
+  </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref } from 'vue'
+import { onShow } from '@dcloudio/uni-app'
+import { matchByCode } from '../../core/matcher.uts'
+import { buildCandidateRows } from '../../core/view-models.uts'
+import type { CandidateRow } from '../../core/view-models.uts'
+import { getState, addOutsidePhoto, getOutsidePhotos } from '../../core/session.uts'
+import { isPickCancelled } from '../../core/platform.uts'
+import { loadState } from '../../platform/persist.uts'
+import type { ScanResult, UniFail } from '../../platform/uni-callbacks.uts'
+import { captureAndSave } from '../../platform/photo-store.uts'
+import { dlog } from '../../platform/dlog.uts'
+import CandidateCard from '../../components/CandidateCard.uvue'
+
+const candidates = ref<CandidateRow[]>([])
+const outsideCode = ref('')
+const message = ref('')
+const manual = ref('')
+const scanning = ref(false)
+
+/**
+ * 连续扫码的重开相机标记存本地 storage（key），不存内存：
+ * UTS 里页面模块实例可能随导航被回收，内存变量跨页不可靠。
+ * 详情页保存成功后写入 '1'，本页 onShow 读取并立即清除。
+ */
+const RESCAN_KEY = 'continuous_rescan'
+
+// handleCode 必须定义在 startScan 之前：<script setup> 编译成 Kotlin 的局部函数，
+// 后面的局部函数对前面不可见，扫码回调里引用会报 Unresolved reference 'handleCode'。
+async function handleCode(raw: string) {
+  // 每个页面一份 core/session 实例：这个页面自己没灌过状态，
+  // 直接 getState() 会拿到空清单（表现为「还没有导入资产清单」）。
+  await loadState()
+  candidates.value = []
+  outsideCode.value = ''
+  message.value = ''
+
+  const state = getState()
+  if (state.assets.length == 0) {
+    message.value = '还没有导入资产清单'
+    return
+  }
+
+  const result = matchByCode(state.assets, raw)
+  if (result.code.length == 0) {
+    // 把扫到的原文带出来，现场才知道是码印错了还是扫到了别的码
+    const shown: string = raw.length > 30 ? raw.substring(0, 30) + '…' : raw
+    message.value = '这个二维码里没有可用的财政编号：' + shown
+    return
+  }
+  if (result.kind == 'unique') {
+    // 连续模式：带参数告诉详情页「保存后写重扫标记并自动返回」。
+    if (state.settings.continuousScan) {
+      uni.navigateTo({
+        url: '/pages/asset/asset?importRow=' + result.assets[0].importRow.toString() + '&continuous=1'
+      })
+    } else {
+      uni.navigateTo({ url: '/pages/asset/asset?importRow=' + result.assets[0].importRow.toString() })
+    }
+    return
+  }
+  if (result.kind == 'multiple') {
+    candidates.value = buildCandidateRows(result)
+    return
+  }
+  outsideCode.value = result.code
+  message.value = '清单外资产，可拍照后单独导出'
+}
+
+// #ifdef APP-HARMONY
+/**
+ * 鸿蒙走系统扫码（@kit.ScanKit 的 scanBarcode.startScanForResult）：
+ * 取景和相机权限都由系统扫码界面负责，App 自己不开 camera 组件。
+ * 之前用 camera mode="scanCode" 在鸿蒙上只能拿到一块空白 surface（黑屏、扫不到码），
+ * 根因是 ohos.permission.CAMERA 是 user_grant，App 侧没有申请，authResults 一直是 -1。
+ * 交给系统扫码后既不用申请权限，也不用维护租约，行为跟安卓的取景层等价。
+ */
+function startHarmonyScan(): void {
+  uni.scanCode({
+    onlyFromCamera: true,
+    scanType: ['qrCode', 'barCode'],
+    success: (res: ScanResult) => {
+      dlog('[scan] 系统扫码返回：' + res.result)
+      handleCode(res.result)
+    },
+    fail: (err: UniFail) => {
+      const msg: string = err.errMsg == null ? '' : err.errMsg
+      dlog('[scan] 系统扫码取消或失败：' + msg)
+      // 用户主动返回不算错误，不打扰现场；真失败才提示。
+      if (msg.indexOf('cancel') < 0 && msg.length > 0) {
+        message.value = '扫码失败：' + msg
+      }
+    }
+  })
+}
+// #endif
+
+async function startScan() {
+  await loadState()
+  const state = getState()
+  if (state.settings.collectorId.length == 0) {
+    message.value = '请先在设置里填写人员代号，再开始采集'
+    return
+  }
+  if (state.assets.length == 0) {
+    message.value = '还没有导入资产清单'
+    return
+  }
+  message.value = ''
+  // #ifdef APP-HARMONY
+  startHarmonyScan()
+  return
+  // #endif
+  // 不用 uni.scanCode：在 uni-app x 安卓离线包里它静默无响应（不拉相机、也不回调 fail）。
+  // 官方推荐的是 camera 组件 mode="scanCode" + @scancode 事件，见
+  // hello-uni-app-x/pages/component/camera/camera-scan-code.uvue。
+  scanning.value = true
+}
+
+function stopScan() {
+  scanning.value = false
+  // 手动取消就把可能残留的重扫标记清掉，下次进来别自动开相机。
+  uni.removeStorageSync(RESCAN_KEY)
+}
+
+/**
+ * 连续扫码：详情页保存成功后写 RESCAN_KEY 再 navigateBack，回到本页触发 onShow。
+ * 这里读取并立即清除标记，然后重新拉起取景层（scanning 从 false→true，
+ * camera 组件重建），实现「保存完立刻扫下一个」。
+ * 首次进页面没有标记，不受影响；读不存在的 key 返回的是错误字符串，
+ * 所以用 === '1' 严格判断，避免误触发。
+ */
+onShow(() => {
+  let pending: string = ''
+  try {
+    const v = uni.getStorageSync(RESCAN_KEY)
+    // getStorageSync 返回 any；用 toString() 收口，不用 typeof（UTS/Kotlin 侧
+    // typeof 对 String 的判定在真机上不可靠，曾导致 '1' 被漏判）。
+    if (v != null && v.toString() == '1') {
+      pending = '1'
+    }
+  } catch (error) {
+    pending = ''
+  }
+  if (pending != '1') {
+    return
+  }
+  uni.removeStorageSync(RESCAN_KEY)
+  dlog('[scan] 连续扫码：检测到重扫标记，重新打开相机')
+  startScan()
+})
+
+/** 相机初始化完成才会真正出画面；没有这条日志说明组件根本没启动。 */
+function onCamInit(event: UniCameraInitDoneEvent) {
+  const zoom: number | null = event.detail.maxZoom
+  dlog('[camera] initdone maxZoom=' + (zoom == null ? '?' : zoom.toString()))
+}
+
+function onCamError(event: UniCameraErrorEvent) {
+  const raw: string | null = event.detail.errMsg
+  const msg: string = raw == null ? '' : raw
+  dlog('[camera] error ' + (msg.length > 0 ? msg : 'unknown'))
+  scanning.value = false
+  message.value = '相机打不开：' + (msg.length > 0 ? msg : '请检查系统相机权限')
+}
+
+function onCamStop(event: UniCameraStopEvent) {
+  dlog('[camera] stop')
+}
+
+function onScanned(event: UniCameraScanCodeEvent) {
+  // detail.result 是 String?（相机可能只给出 type 没有内容），先收口再判空。
+  const raw: string | null = event.detail.result
+  if (raw == null || raw.length == 0) {
+    return
+  }
+  scanning.value = false
+  handleCode(raw)
+}
+
+function submitManual() {
+  handleCode(manual.value)
+  manual.value = ''
+}
+
+/** 用框架的 UniInputEvent 显式接收；自定义 detail 结构在 Kotlin 侧不会挂上监听。 */
+function onManualInput(event: UniInputEvent) {
+  manual.value = event.detail.value
+}
+
+async function openAsset(importRow: number) {
+  candidates.value = []
+  // 候选卡片是 handleCode 之后才点的，这里重新取一次设置，避免用户中途改过开关。
+  await loadState()
+  const state = getState()
+  if (state.settings.continuousScan) {
+    uni.navigateTo({ url: '/pages/asset/asset?importRow=' + importRow.toString() + '&continuous=1' })
+  } else {
+    uni.navigateTo({ url: '/pages/asset/asset?importRow=' + importRow.toString() })
+  }
+}
+
+async function captureOutside(): Promise<void> {
+  const state = getState()
+  const code: string = outsideCode.value
+  if (code.length == 0) {
+    return
+  }
+  try {
+    const existing: string[] = []
+    const trapped = getOutsidePhotos()
+    for (let i: number = 0; i < trapped.length; i++) {
+      existing.push(trapped[i].fileName)
+    }
+    const photos = await captureAndSave(
+      state.settings.photoQuality,
+      'camera',
+      1,
+      code,
+      '',
+      -(getOutsidePhotos().length + 1),
+      existing,
+      false
+    )
+    for (let i: number = 0; i < photos.length; i++) {
+      addOutsidePhoto(photos[i])
+    }
+    uni.showToast({ title: '已保存：' + photos[0].fileName, icon: 'none' })
+    outsideCode.value = ''
+  } catch (error) {
+    // 在相机里取消不算失败，留空就行
+    if (isPickCancelled(error)) {
+      return
+    }
+    message.value = '拍照失败：' + error.toString()
+  }
+}
+</script>
+
+<style>
+.page-root {
+  flex: 1;
+}
+.page {
+  padding: 16px;
+  background-color: #f4f5f7;
+}
+.card {
+  padding: 16px;
+  margin-bottom: 12px;
+  background-color: #ffffff;
+  border-radius: 12px;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #e3e6eb;
+}
+.title {
+  font-size: 18px;
+  font-weight: bold;
+  color: #1a1a1a;
+}
+.hint {
+  margin-top: 8px;
+  font-size: 13px;
+  color: #5c6370;
+  line-height: 20px;
+}
+.section {
+  font-size: 14px;
+  font-weight: bold;
+  color: #1a1a1a;
+  margin-bottom: 8px;
+}
+.warn {
+  color: #d97706;
+}
+.meta {
+  margin-top: 6px;
+  font-size: 13px;
+  color: #5c6370;
+}
+.error {
+  margin-top: 10px;
+  font-size: 13px;
+  color: #d9363e;
+}
+.manual {
+  flex-direction: row;
+  margin-top: 10px;
+}
+.manual-input {
+  flex: 1;
+  height: 40px;
+  background-color: #f7f8fa;
+  border-radius: 8px;
+  padding-left: 10px;
+  padding-right: 10px;
+  font-size: 14px;
+  color: #1a1a1a;
+}
+.primary {
+  margin-top: 14px;
+  background-color: #1a6dff;
+  color: #ffffff;
+  border-radius: 8px;
+  font-size: 15px;
+}
+.secondary {
+  margin-left: 8px;
+  width: 88px;
+  background-color: #e8f0ff;
+  color: #1a6dff;
+  border-radius: 8px;
+  font-size: 14px;
+}
+.scan-layer {
+  position: fixed;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 99;
+  background-color: #000000;
+}
+.scan-camera {
+  width: 100%;
+  height: 100%;
+}
+.scan-tip {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: 120px;
+}
+.scan-tip-text {
+  font-size: 14px;
+  color: #ffffff;
+  text-align: center;
+}
+.scan-cancel {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: 48px;
+  color: #1a1a1a;
+  background-color: #ffffff;
+}
+</style>

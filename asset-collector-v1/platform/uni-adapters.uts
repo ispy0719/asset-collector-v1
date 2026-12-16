@@ -1,0 +1,601 @@
+import { CANCEL_PREFIX } from '../core/platform.uts'
+import type { CameraGateway, FileGateway, PickSource, ShareGateway } from '../core/platform.uts'
+import { dlog } from './dlog.uts'
+
+// #ifdef APP-HARMONY
+// 只能用底层真实模块名；写成 '@kit.XxxKit' 会被编译成不存在的 '@ohos:XxxKit'。
+import fileUri from '@ohos.file.fileuri'
+import uniformTypeDescriptor from '@ohos.data.uniformTypeDescriptor'
+import wantConstant from '@ohos.app.ability.wantConstant'
+import systemShare from '@hms.collaboration.systemShare'
+// #endif
+
+// #ifdef APP-ANDROID
+import Intent from 'android.content.Intent'
+import ClipData from 'android.content.ClipData'
+import ContentValues from 'android.content.ContentValues'
+import MediaStore from 'android.provider.MediaStore'
+import Environment from 'android.os.Environment'
+import Build from 'android.os.Build'
+import Uri from 'android.net.Uri'
+import FileInputStream from 'java.io.FileInputStream'
+import Channels from 'java.nio.channels.Channels'
+// #endif
+
+/**
+ * uni-app x 平台适配层：把 uni API 的 callback 风格包成 Promise。
+ * 这一层是唯一与平台耦合的代码，核心逻辑（core/）不直接调用 uni.*。
+ *
+ * 两个必须遵守的写法约束（都是 Kotlin 后端编译失败后定位出来的）：
+ *
+ * 1) 对象字面量里必须用「箭头函数属性」而不是「对象方法简写」。
+ *    写成 `write(path, data) { ... }` 时 UTS 只生成 UTSJSONObject，返回类型
+ *    对不上 FileGateway；写成 `write: (path, data) => ...` 才能生成
+ *    FileGateway(...) 构造调用。
+ *
+ * 2) 回调形参不要写自定义类型注解，交给 UTS 按 uni 的 d.ts 推断。
+ *    uni 期望的是 IFileSystemManagerFail / IShareWithSystemFail 这类类型，
+ *    自己在 uni-callbacks.uts 里另起的 UniFail 在 Kotlin 侧是另一个类，
+ *    会报 "actual type is 'Function1<UniFail, Unit>', but
+ *    'Function1<IFileSystemManagerFail, Unit>' was expected"。
+ *    推断出来的类型都有 errMsg / errCode，所以通用错误处理只接收这两个基础类型。
+ */
+
+/**
+ * 系统分享被用户取消时的错误码（uni-app x 官方错误码表）。
+ * 取消不是失败：ZIP 已经落盘，用户重新点导出即可，不应该弹「导出失败」。
+ */
+const SHARE_CANCELLED_CODE: number = 1310600
+
+function toError(message: string | null, code: number): Error {
+  if (message != null && message.length > 0) {
+    return new Error(message)
+  }
+  return new Error('平台接口失败（错误码 ' + code.toString() + '）')
+}
+
+function shareFail(message: string | null, code: number, reject: (error: Error) => void): void {
+  // ArkTS 下缺键可能给 null，errCode 失配时再看 errMsg 里有没有 cancel / 取消，
+  // 否则「用户取消分享」会被当成真实失败，弹「发送失败」。
+  const text: string = message == null ? '' : message
+  const cancelled: boolean = code == SHARE_CANCELLED_CODE ||
+    text.toLowerCase().indexOf('cancel') >= 0 || text.indexOf('取消') >= 0
+  if (cancelled) {
+    reject(new Error(CANCEL_PREFIX + '用户取消分享'))
+    return
+  }
+  reject(toError(message, code))
+}
+
+export function createFileGateway(): FileGateway {
+  const fs = uni.getFileSystemManager()
+  // 先赋给带类型标注的常量再 return：直接 `return { ... }` 时 UTS 不把返回类型
+  // 当作对象字面量的上下文类型，只生成 UTSJSONObject，Kotlin 侧报
+  // "Return type mismatch: expected 'FileGateway', actual 'UTSJSONObject'"。
+  const gateway: FileGateway = {
+    write: (path: string, data: Uint8Array): Promise<void> => {
+      return new Promise<void>((resolve, reject) => {
+        fs.writeFile({
+          filePath: path,
+          data: data.buffer as ArrayBuffer,
+          success: () => resolve(),
+          fail: (fail) => reject(toError(fail.errMsg, fail.errCode))
+        })
+      })
+    },
+    read: (path: string): Promise<Uint8Array> => {
+      return new Promise<Uint8Array>((resolve, reject) => {
+        fs.readFile({
+          filePath: path,
+          // 不传 encoding 时返回 ArrayBuffer（Android 4.31+ / iOS 4.61+）；
+          // 官方类型声明是 string | ArrayBuffer，这里按二进制读取后转成字节数组。
+          // res.data 在类型声明里是 string | ArrayBuffer；不传 encoding 时运行时
+          // 一定是 ArrayBuffer，但 Kotlin 侧拿到的是 Any，必须先断言再构造
+          // （否则 Uint8Array(...) 的四个重载都不匹配）。
+          success: (res) => resolve(new Uint8Array(res.data as ArrayBuffer)),
+          fail: (fail) => reject(toError(fail.errMsg, fail.errCode))
+        })
+      })
+    },
+    exists: (path: string): Promise<boolean> => {
+      return new Promise<boolean>((resolve) => {
+        fs.access({
+          path,
+          success: () => resolve(true),
+          fail: () => resolve(false)
+        })
+      })
+    },
+    remove: (path: string): Promise<void> => {
+      return new Promise<void>((resolve, reject) => {
+        fs.unlink({
+          filePath: path,
+          success: () => resolve(),
+          fail: (fail) => reject(toError(fail.errMsg, fail.errCode))
+        })
+      })
+    },
+    mkdir: (path: string): Promise<void> => {
+      return new Promise<void>((resolve, reject) => {
+        fs.mkdir({
+          dirPath: path,
+          // 递归建目录：沙箱根目录一定存在，但上层被清掉时也不会失败
+          recursive: true,
+          success: () => resolve(),
+          fail: (fail) => reject(toError(fail.errMsg, fail.errCode))
+        })
+      })
+    },
+    list: (dir: string): Promise<string[]> => {
+      return new Promise<string[]>((resolve, reject) => {
+        fs.readdir({
+          dirPath: dir,
+          // ReadDirSuccessResult.files 是 string[]（仅名字，不含路径前缀）。
+          // 不用 readdirSync：同步 API 在鸿蒙 VDOM 下和回调风格不一致，统一走回调。
+          success: (res) => resolve(res.files),
+          fail: (fail) => reject(toError(fail.errMsg, fail.errCode))
+        })
+      })
+    },
+    copy: (from: string, to: string): Promise<void> => {
+      return new Promise<void>((resolve, reject) => {
+        fs.copyFile({
+          srcPath: from,
+          destPath: to,
+          success: () => resolve(),
+          fail: (fail) => reject(toError(fail.errMsg, fail.errCode))
+        })
+      })
+    }
+  }
+  return gateway
+}
+
+
+// #ifdef APP-HARMONY
+/** 把 uni 的虚拟路径（unifile://usr/...）转成系统可见的真实路径。 */
+function harmonyRealPath(path: string): string {
+  try {
+    let real: string = UTSHarmony.convert2AbsFullPath(path)
+    // unifile://usr/ + '/exports' 会拼出 //，部分第三方应用（WPS）解析这种路径会失败
+    while (real.indexOf('//') >= 0) {
+      real = real.replaceAll('//', '/')
+    }
+    return real
+  } catch (error) {
+    dlog('[share] 路径转换失败：' + error.toString())
+    return path
+  }
+}
+
+/** 按扩展名取鸿蒙 UTD 类型；查不到时退回 general.file。 */
+function harmonyUtdType(path: string): string {
+  try {
+    const uriPath: string = harmonyRealPath(path)
+    const dot: number = uriPath.lastIndexOf('.')
+    if (dot >= 0 && dot < uriPath.length - 1) {
+      const ext: string = uriPath.substring(dot)
+      const found: string | null = uniformTypeDescriptor.getUniformDataTypeByFilenameExtension(ext)
+      if (found != null && found.length > 0) {
+        return found
+      }
+    }
+  } catch (error) {
+    dlog('[share] 查询 UTD 类型失败：' + error.toString())
+  }
+  return uniformTypeDescriptor.UniformDataType.FILE
+}
+
+function harmonyFileUri(path: string): string {
+  return fileUri.getUriFromPath(harmonyRealPath(path))
+}
+
+function harmonyMimeType(path: string): string {
+  const uriPath: string = harmonyRealPath(path)
+  const dot: number = uriPath.lastIndexOf('.')
+  if (dot >= 0 && dot < uriPath.length - 1) {
+    const mime: string | null = UTSHarmony.getMimeTypeFromExtension(uriPath.substring(dot + 1).toLowerCase())
+    if (mime != null && mime.length > 0) {
+      return mime
+    }
+  }
+  return 'application/octet-stream'
+}
+
+/** 鸿蒙原生分享：file:// URI + 精确 UTD，系统面板才会出现华为分享 / WPS。 */
+function harmonyShareFile(path: string, title: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    try {
+      const context = UTSHarmony.getUIAbilityContext()
+      const uri: string = harmonyFileUri(path)
+      const utdType: string = harmonyUtdType(path)
+      dlog('[share] 分享 uri=' + uri + ' utd=' + utdType)
+      const record: systemShare.SharedRecord = {
+        utd: utdType,
+        uri,
+        title
+      }
+      const data = new systemShare.SharedData(record)
+      const controller = new systemShare.ShareController(data)
+      // 只负责把系统面板拉起来：面板开启后用户会立刻看到，不能等 show 的 Promise
+      // 结束才放行（它要等分享面板关闭，跨 JS 桥还可能一直不回调），否则页面按钮会卡灰。
+      controller.show(context, {
+        previewMode: systemShare.SharePreviewMode.DEFAULT,
+        selectionMode: systemShare.SelectionMode.SINGLE
+      }).then(() => {
+        dlog('[share] 系统分享面板已关闭')
+      }).catch((error) => {
+        dlog('[share] 系统分享面板异常：' + error.toString())
+      })
+      resolve()
+    } catch (error) {
+      reject(new Error('系统分享失败：' + error.toString()))
+    }
+  })
+}
+
+/** 鸿蒙原生打开：viewData + 精确 MIME + 只读 URI 授权，并强制弹出应用选择器（可选 WPS）。 */
+function harmonyOpenFile(path: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    try {
+      const params: Record<string, Object> = {} as Record<string, Object>
+      params['ohos.ability.params.showDefaultPicker'] = true as Object
+      const uri: string = harmonyFileUri(path)
+      const mime: string = harmonyMimeType(path)
+      dlog('[open] 打开 uri=' + uri + ' mime=' + mime + ' real=' + harmonyRealPath(path))
+      const want: Want = {
+        action: 'ohos.want.action.viewData',
+        uri,
+        type: mime,
+        flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION |
+          wantConstant.Flags.FLAG_AUTH_WRITE_URI_PERMISSION,
+        parameters: params
+      }
+      const context = UTSHarmony.getUIAbilityContext()
+      // startAbility 的 Promise 经桥接后可能一直不回调；拉起动作本身是同步发出的，
+      // 先放行页面状态，失败时再退回 uni.openDocument。
+      context.startAbility(want).then(() => {
+        dlog('[open] 已拉起系统打开方式')
+      }).catch((error) => {
+        dlog('[open] 原生打开异常，退回 uni.openDocument：' + error.toString())
+        const dot: number = path.lastIndexOf('.')
+        const ext: string = dot >= 0 ? path.substring(dot + 1).toLowerCase() : ''
+        const docType: string | null = (ext == 'xlsx' || ext == 'xls' || ext == 'docx' ||
+          ext == 'doc' || ext == 'pptx' || ext == 'ppt' || ext == 'pdf' || ext == 'csv') ? ext : null
+        uni.openDocument({
+          filePath: path,
+          fileType: docType,
+          success: () => {},
+          fail: (fail) => dlog('[open] uni.openDocument 也失败：' + fail.errMsg)
+        })
+      })
+      resolve()
+    } catch (error) {
+      reject(new Error('打开文件失败：' + error.toString()))
+    }
+  })
+}
+// #endif
+
+// #ifdef APP-ANDROID
+function androidDocMime(path: string): string {
+  const dot: number = path.lastIndexOf('.')
+  const ext: string = dot >= 0 ? path.substring(dot + 1).toLowerCase() : ''
+  if (ext == 'xlsx') {
+    return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+  }
+  if (ext == 'xls') {
+    return 'application/vnd.ms-excel'
+  }
+  if (ext == 'csv') {
+    return 'text/csv'
+  }
+  if (ext == 'zip') {
+    return 'application/zip'
+  }
+  if (ext == 'pdf') {
+    return 'application/pdf'
+  }
+  return 'application/octet-stream'
+}
+
+function androidFileName(path: string): string {
+  const slash: number = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+  return slash >= 0 ? path.substring(slash + 1) : path
+}
+
+/**
+ * Android 11+ 把导出文件复制到公共「下载/资产盘点」目录并返回 content:// URI。
+ * WPS 收到其它 App 私有 FileProvider 的 URI 时，会把它转成自己的缓存 URI
+ * 却拿不到原 App 的读取权限，报「当前应用未给予 WPS 文件打开权限」；
+ * 放到公共下载目录再授权，WPS 和系统查看器都能直接打开。
+ */
+function androidCopyToDownloads(path: string): string | null {
+  if (Build.VERSION.SDK_INT < 29) {
+    return null
+  }
+  try {
+    const context = UTSAndroid.getAppContext()
+    if (context == null) {
+      return null
+    }
+    const name: string = androidFileName(path)
+    const values = new ContentValues()
+    values.put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+    values.put(MediaStore.MediaColumns.MIME_TYPE, androidDocMime(path))
+    values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + '/资产盘点导出')
+    const resolver = context.getContentResolver()
+    const uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+    if (uri == null) {
+      dlog('[open] 创建公共下载文件失败：insert 返回空')
+      return null
+    }
+    const output = resolver.openOutputStream(uri)
+    if (output == null) {
+      dlog('[open] 打开公共下载文件输出流失败')
+      return null
+    }
+    // uni 传给页面的是虚拟路径 unifile://usr/exports/...，java.io 不认，
+    // 必须换成真实沙箱路径 /data/user/0/<包名>/files/exports/...。
+    let realPath: string = path
+    if (path.indexOf('unifile:') == 0) {
+      let rest: string = path.substring(8)
+      while (rest.startsWith('/')) {
+        rest = rest.substring(1)
+      }
+      if (rest.startsWith('usr/')) {
+        rest = rest.substring(4)
+      }
+      // Android 上 uni.env.USER_DATA_PATH（unifile://usr）对应「外置」应用专属目录
+      // /storage/emulated/0/Android/data/<包名>/files，不是内部 /data/user/0/.../files。
+      const externalRoot = context.getExternalFilesDir('')
+      const baseDir: string = externalRoot != null
+        ? externalRoot.getAbsolutePath()
+        : context.getFilesDir().getAbsolutePath()
+      realPath = baseDir + '/' + rest
+    }
+    try {
+      const input = new FileInputStream(realPath)
+      const source = input.getChannel()
+      const target = Channels.newChannel(output)
+      const total: Long = source.size()
+      let offset: Long = 0
+      while (offset < total) {
+        const written: Long = source.transferTo(offset, total - offset, target)
+        if (written <= 0) {
+          break
+        }
+        offset += written
+      }
+      target.close()
+      source.close()
+      input.close()
+      return uri.toString()
+    } catch (copyError) {
+      dlog('[open] 复制到公共下载目录失败：' + copyError.toString())
+      try {
+        resolver.delete(uri, null, null)
+      } catch (deleteError) {
+        dlog('[open] 清理空的公共副本失败：' + deleteError.toString())
+      }
+      return null
+    }
+  } catch (error) {
+    dlog('[open] 写入公共下载目录失败：' + error.toString())
+    return null
+  }
+}
+
+function androidOpenWithSystem(path: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    try {
+      const uriText: string | null = androidCopyToDownloads(path)
+      if (uriText == null) {
+        reject(new Error('无法写入公共下载目录'))
+        return
+      }
+      const uri: Uri = Uri.parse(uriText)
+      const name: string = androidFileName(path)
+      const mime: string = androidDocMime(path)
+      dlog('[open] Android 公共副本 uri=' + uriText)
+      const intent = new Intent(Intent.ACTION_VIEW)
+      intent.setDataAndType(uri, mime)
+      intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      intent.setClipData(ClipData.newRawUri(name, uri))
+      const chooser = Intent.createChooser(intent, '打开方式')
+      chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      const context = UTSAndroid.getUniActivity()
+      if (context == null) {
+        reject(new Error('拿不到当前界面'))
+        return
+      }
+      context.startActivity(chooser)
+      resolve()
+    } catch (error) {
+      reject(new Error('原生打开失败：' + error.toString()))
+    }
+  })
+}
+// #endif
+
+/**
+ * 多通道发送网关。
+ *
+ * 坑点记录：`uni.shareWithSystem({ type:'file' })` 是纯系统级分享，
+ * 既没有指定目标应用包名的参数，也由系统按共享类型过滤接收者。
+ * 鸿蒙上微信没有注册接收 zip 的分享类型，面板里只剩「微信输入法」，
+ * 用户以为「找不到微信」。所以除了 file 之外再提供 text / openDocument /
+ * 剪贴板三条不依赖微信注册文件分享的通道。
+ */
+export function createShareGateway(): ShareGateway {
+  // 同 createFileGateway：先落到带类型标注的常量，才能生成 ShareGateway(...) 构造调用。
+  const gateway: ShareGateway = {
+    shareFile: (path: string, title: string): Promise<void> => {
+      return new Promise<void>((resolve, reject) => {
+        // #ifdef APP-HARMONY
+        harmonyShareFile(path, title).then(() => {
+          resolve()
+        }).catch((error) => {
+          dlog('[share] 原生分享失败，退回 uni 分享：' + error.toString())
+          uni.shareWithSystem({
+            type: 'file',
+            filePaths: [path],
+            summary: title,
+            success: () => resolve(),
+            fail: (fail) => shareFail(fail.errMsg, fail.errCode, reject)
+          })
+        })
+        // #endif
+        // #ifndef APP-HARMONY
+        uni.shareWithSystem({
+          type: 'file',
+          filePaths: [path],
+          summary: title,
+          success: () => resolve(),
+          fail: (fail) => shareFail(fail.errMsg, fail.errCode, reject)
+        })
+        // #endif
+      })
+    },
+    shareText: (text: string, title: string): Promise<void> => {
+      return new Promise<void>((resolve, reject) => {
+        uni.shareWithSystem({
+          type: 'text',
+          // 文本分享里微信一定会出现：把文件名和保存位置一起发出去，
+          // 用户在电脑端 / 手机端按路径去微信「文件」里选取 ZIP。
+          summary: title + '\n' + text,
+          success: () => resolve(),
+          fail: (fail) => shareFail(fail.errMsg, fail.errCode, reject)
+        })
+      })
+    },
+    openWithSystem: (path: string): Promise<void> => {
+      return new Promise<void>((resolve, reject) => {
+        const openByUni = (): void => {
+          const dot: number = path.lastIndexOf('.')
+          const ext: string = dot >= 0 ? path.substring(dot + 1).toLowerCase() : ''
+          const docType: string | null = (ext == 'xlsx' || ext == 'xls' || ext == 'docx' ||
+            ext == 'doc' || ext == 'pptx' || ext == 'ppt' || ext == 'pdf' || ext == 'csv') ? ext : null
+          uni.openDocument({
+            filePath: path,
+            fileType: docType,
+            success: () => resolve(),
+            fail: (fail) => {
+              uni.shareWithSystem({
+                type: 'file',
+                filePaths: [path],
+                summary: '资产采集离线包',
+                success: () => resolve(),
+                fail: (shareError) => shareFail(shareError.errMsg, shareError.errCode, reject)
+              })
+            }
+          })
+        }
+        // #ifdef APP-HARMONY
+        harmonyOpenFile(path).then(() => {
+          resolve()
+        }).catch((error) => {
+          dlog('[open] 原生打开失败，退回 uni.openDocument：' + error.toString())
+          openByUni()
+        })
+        // #endif
+        // #ifdef APP-ANDROID
+        androidOpenWithSystem(path).then(() => {
+          resolve()
+        }).catch((error) => {
+          dlog('[open] Android 公共副本打开失败，退回 uni.openDocument：' + error.toString())
+          openByUni()
+        })
+        // #endif
+        // #ifdef APP-IOS
+        openByUni()
+        // #endif
+      })
+    },
+    copyPath: (path: string): Promise<void> => {
+      return new Promise<void>((resolve, reject) => {
+        uni.setClipboardData({
+          data: path,
+          success: () => resolve(),
+          // 四个通道的失败判定必须一致：取消分享（1310600）不该弹「失败」。
+          fail: (fail) => shareFail(fail.errMsg, fail.errCode, reject)
+        })
+      })
+    }
+  }
+  return gateway
+}
+
+export function createCameraGateway(quality: 'normal' | 'high'): CameraGateway {
+  const gateway: CameraGateway = {
+    pick: (source: PickSource, count: number): Promise<string[]> => {
+      const wanted: number = source == 'camera' ? 1 : count
+      return new Promise<string[]>((resolve, reject) => {
+        uni.chooseImage({
+          count: wanted,
+          sourceType: [source],
+          sizeType: quality == 'high' ? ['original'] : ['compressed'],
+          success: (res) => {
+            if (res.tempFilePaths.length == 0) {
+              reject(new Error('没有选到照片'))
+              return
+            }
+            // count 在部分平台只当建议值（鸿蒙相册一次可能返回更多），这里按上限截断
+            resolve(res.tempFilePaths.slice(0, wanted))
+          },
+          fail: (fail) => reject(toError(fail.errMsg, fail.errCode))
+        })
+      })
+    }
+  }
+  return gateway
+}
+
+/**
+ * 应用沙箱根目录，所有采集数据都只写在这里。
+ *
+ * 不能只用 `uni.env.USER_DATA_PATH`：真机（Redmi 12R / Android 15 / uni-app x 5.38
+ * 离线包）上它取到的是空串，state.json 就被写到 "/state.json"，写入失败又被上层的
+ * catch 吞掉——表现是「导入成功、重启后清单空白」，看起来像数据丢了。
+ * 取不到时直接问 Android 要 files 目录，这条路径在离线包里稳定可用。
+ */
+let sandboxLogged: boolean = false
+
+export function sandboxRoot(): string {
+  let fromUni: string = ''
+  try {
+    const value = uni.env.USER_DATA_PATH
+    if (value != null) {
+      fromUni = value as string
+    }
+  } catch (error) {
+    dlog('[sandbox] 读 uni.env.USER_DATA_PATH 异常：' + error.toString())
+  }
+
+  if (fromUni.length > 0) {
+    if (!sandboxLogged) {
+      sandboxLogged = true
+      dlog('[sandbox] 用 uni.env.USER_DATA_PATH=' + fromUni)
+    }
+    return fromUni
+  }
+
+  // #ifdef APP-ANDROID
+  const context = UTSAndroid.getAppContext()
+  if (context != null) {
+    const dir = context.getFilesDir()
+    if (dir != null) {
+      const path: string = dir.getAbsolutePath()
+      if (!sandboxLogged) {
+        sandboxLogged = true
+        dlog('[sandbox] USER_DATA_PATH 为空，回退 filesDir=' + path)
+      }
+      return path
+    }
+  }
+  // #endif
+
+  dlog('[sandbox] 沙箱根目录为空，数据将无法保存')
+  return fromUni
+}

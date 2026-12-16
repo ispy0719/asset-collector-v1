@@ -1,0 +1,615 @@
+<template>
+  <!-- 鸿蒙 App 是 VDOM 模式、页面本身不滚；最外层必须 scroll-view + 内联 flex:1。 -->
+  <scroll-view style="flex:1">
+  <view class="page">
+    <view class="card">
+      <text class="title">资产盘点扫码</text>
+      <text class="meta">人员代号：{{ collectorId.length > 0 ? collectorId : '未设置，请先到设置里填写' }}</text>
+      <text class="meta">清单：{{ imported ? '已导入' : '未导入' }}</text>
+      <view class="bar-wrap">
+        <SummaryBar
+          :valid="validCodes"
+          :empty-count="emptyCodes"
+          :dup="duplicateGroups"
+          :photos="photoCount"
+        />
+      </view>
+      <text class="meta">今日已采集 {{ todayCollected }} 条</text>
+    </view>
+
+    <view class="card">
+      <button class="primary" @click="go('/pages/import/import')">导入资产清单</button>
+      <button class="primary" @click="go('/pages/scan/scan')">扫码采集</button>
+      <button class="secondary" @click="go('/pages/records/records')">采集记录</button>
+      <button class="secondary" @click="go('/pages/settings/settings')">设置</button>
+    </view>
+
+    <view class="card">
+      <button class="export" @click="exportNow">导出并发送</button>
+      <text class="hint">导出会生成 ZIP，保存在手机的应用私有目录里。部分手机（尤其鸿蒙）的系统分享面板不显示微信——微信没有注册接收 ZIP，这一步换参数也解决不了，所以导出后让你选发送方式：①「系统分享文件」——安卓上微信通常直接可选；②「只发文字说明」——文字面板里一定有微信，但**消息里不含 ZIP 文件**；③「用其他应用打开 ZIP」——交给 WPS / 文件管理器，能打开就自行另存，打不开会自动转系统分享；④「复制路径」——配合文件管理器按路径定位。最稳的是用数据线把手机里的 ZIP 拷到电脑。ZIP 已经存在手机上，任何一步没成功都可以重来。</text>
+      <text v-if="exportMessage.length > 0" class="meta">{{ exportMessage }}</text>
+
+      <view v-if="exportPaths.length > 0" class="paths">
+        <view v-for="p in exportPaths" :key="p" class="path-row">
+          <text class="path-name">{{ fileName(p) }}</text>
+          <text class="path-value">{{ p }}</text>
+          <button class="ghost small" @click="copyOnePath(p)">复制路径</button>
+        </view>
+        <button class="secondary" @click="chooseSendChannel">重新选择发送方式</button>
+      </view>
+    </view>
+
+    <view class="card">
+      <text class="section">数据恢复</text>
+      <text class="hint">误导入新清单或清空数据后，可在这里找回历史归档。每次导入新清单前，旧数据都会自动留档。</text>
+      <button class="secondary" @click="openArchives">查看并恢复归档</button>
+      <text v-if="archiveMessage.length > 0" class="meta">{{ archiveMessage }}</text>
+    </view>
+  </view>
+  </scroll-view>
+</template>
+
+<script lang="uts">
+import { buildHomeSummary } from '../../core/view-models.uts'
+import type { HomeSummary } from '../../core/view-models.uts'
+import { getOutsidePhotos, getState } from '../../core/session.uts'
+import { DEFAULT_MAX_RECORDS, buildExportPackages } from '../../core/export-package.uts'
+import type { PhotoFile } from '../../core/export-package.uts'
+import { exportPackages, isShareCancelled } from '../../core/platform.uts'
+import { createFileGateway, createShareGateway, sandboxRoot } from '../../platform/uni-adapters.uts'
+import { readPhotoBytes } from '../../platform/photo-store.uts'
+import {
+  collectedCount,
+  listArchives,
+  loadState,
+  nowStamp,
+  readExportMark,
+  restoreArchive,
+  saveState,
+  todayText,
+  writeExportMark
+} from '../../platform/persist.uts'
+import type { ArchiveItem } from '../../platform/persist.uts'
+import { savedDirUri, writeToPublicDir } from '../../platform/public-dir.uts'
+import SummaryBar from '../../components/SummaryBar.uvue'
+
+/**
+ * 发送方式选项，顺序与 chooseSendChannel 的分支一一对应。
+ *
+ * 标签必须说清「文件到底有没有发出去」：文字通道只发文字，复制路径只给路径，
+ * 只有第 1 条是真的把 ZIP 递给系统。之前写「另存为到手机」被实测打回——
+ * 那一步用的是系统文档查看器，不是真的另存文件。
+ */
+const SEND_ITEMS: string[] = [
+  '系统分享文件（微信可能不在列表里）',
+  '只发文字说明（不含文件）',
+  '用其他应用打开 ZIP（打不开会转系统分享）',
+  '复制 ZIP 文件路径',
+  '仅保存，稍后再发'
+]
+
+export default {
+  components: { SummaryBar },
+  data() {
+    return {
+      collectorId: '',
+      imported: false,
+      validCodes: 0,
+      emptyCodes: 0,
+      duplicateGroups: 0,
+      photoCount: 0,
+      todayCollected: 0,
+      missingPhotos: 0,
+      exportMessage: '',
+      exportPaths: [] as string[],
+      archiveMessage: '',
+      // 退出提醒：onBackPress 是同步钩子，未导出状态在 onShow 时异步算好存这里。
+      // hasUnExported=true 时第一次返回只弹窗不退出；用户点「仍要退出」才放行。
+      hasUnExported: false,
+      exitArmed: false,
+      exitDialogOpen: false
+    }
+  },
+  onLoad() {
+    this.boot()
+  },
+  onShow() {
+    // uni-app x 里每个页面各有一份 core/session 模块实例，内存状态不共享：
+    // 在设置页存了人员代号、在导入页导入了清单，回首页时本页实例还是旧快照。
+    // 所以 onShow 必须重新从沙箱灌一次，只用 refresh() 会一直显示「未设置」。
+    this.boot()
+    this.refreshExportPaths()
+    // 退出提醒的状态也在这里刷新：采集页新增记录后返回首页，会重新比对水位线。
+    // boot() 是异步的，这里再单独等一次状态读取完成才准确。
+    this.refreshUnExported().then((value: boolean) => {
+      this.hasUnExported = value
+      if (!value) {
+        this.exitArmed = false
+      }
+    })
+  },
+  /**
+   * 退出前提醒：有未导出的采集数据时，第一次按返回只弹窗、不放行。
+   * onBackPress 必须同步返回，所以状态用 onShow 预算好的 this.hasUnExported；
+   * 用户点「仍要退出」置 exitArmed，再按一次返回键才真正退出。
+   */
+  onBackPress(): boolean {
+    if (this.exitDialogOpen || !this.hasUnExported) {
+      return false
+    }
+    if (this.exitArmed) {
+      return false
+    }
+    this.exitDialogOpen = true
+    uni.showModal({
+      title: '有未导出的采集数据',
+      content: '本次采集尚未导出 ZIP，退出后如果误导入新清单虽然会自动留档，但建议先导出到手机再走。要怎么做？',
+      confirmText: '先去导出',
+      cancelText: '仍要退出',
+      success: (res) => {
+        this.exitDialogOpen = false
+        if (res.confirm) {
+          // 去导出：本次返回不放行。导出成功后水位线更新，下次退出不会再提醒
+          this.exportNow()
+        } else {
+          // 用户明确要退出：武装放行标志并提示再按一次。
+          // 首页 navigateBack 不会真正退应用，交给系统默认返回处理才退得掉。
+          this.exitArmed = true
+          uni.showToast({ title: '再按一次返回键退出', icon: 'none' })
+        }
+      },
+      fail: () => {
+        this.exitDialogOpen = false
+      }
+    })
+    return true
+  },
+  methods: {
+    async boot() {
+      try {
+        await loadState()
+      } catch (error) {
+        console.log('读取本地状态失败：' + error.toString())
+      }
+      this.refresh()
+    },
+    refresh() {
+      const summary: HomeSummary = buildHomeSummary(getState(), todayText())
+      this.collectorId = summary.collectorId
+      this.imported = summary.imported
+      this.validCodes = summary.validCodes
+      this.emptyCodes = summary.emptyCodes
+      this.duplicateGroups = summary.duplicateGroups
+      this.photoCount = summary.photoCount
+      this.todayCollected = summary.todayCollected
+    },
+    /**
+     * 从别的页面返回 / 切回前台时，过滤掉已被系统清理的 ZIP 路径。
+     * 否则「重新选择发送方式」会对着一个已经不存在的文件反复失败。
+     */
+    async refreshExportPaths(): Promise<void> {
+      if (this.exportPaths.length == 0) {
+        return
+      }
+      const files = createFileGateway()
+      const alive: string[] = []
+      for (let i: number = 0; i < this.exportPaths.length; i++) {
+        const p: string = this.exportPaths[i]
+        let ok: boolean = false
+        try {
+          ok = await files.exists(p)
+        } catch (error) {
+          ok = false
+        }
+        if (ok) {
+          alive.push(p)
+        }
+      }
+      if (alive.length != this.exportPaths.length) {
+        this.exportPaths = alive
+        if (alive.length == 0) {
+          this.exportMessage = '上次生成的 ZIP 已被系统清理，请重新点「导出并发送」'
+        }
+      }
+    },
+    go(url: string) {
+      uni.navigateTo({ url })
+    },
+    async collectPhotoFiles(): Promise<PhotoFile[]> {
+      const state = getState()
+      const photos: PhotoFile[] = []
+      this.missingPhotos = 0
+      for (let i: number = 0; i < state.records.length; i++) {
+        const record = state.records[i]
+        for (let p: number = 0; p < record.photos.length; p++) {
+          const ref = record.photos[p]
+          // 单张照片文件缺失（删过、或沙箱被清过）不能让整包导出失败：
+          // 跳过这一张，统计出来在导出结果里告诉用户。
+          try {
+            const bytes: Uint8Array = await readPhotoBytes(ref.fileName)
+            photos.push({ importRow: record.importRow, fileName: ref.fileName, bytes })
+          } catch (error) {
+            this.missingPhotos += 1
+            console.log('照片文件缺失，导出时跳过：' + ref.fileName)
+          }
+        }
+      }
+      const trapped = getOutsidePhotos()
+      for (let i: number = 0; i < trapped.length; i++) {
+        photos.push(trapped[i])
+      }
+      return photos
+    },
+    fileName(path: string): string {
+      const slash: number = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+      return slash >= 0 ? path.substring(slash + 1) : path
+    },
+    /**
+     * 文本分享的内容：微信一定在文本分享面板里。
+     *
+     * 不要把 USER_DATA_PATH 的完整绝对路径写进去：那是本机应用私有目录，
+     * 接收方（电脑 / 别人的手机）打不开，写出去只是噪声。这里只带文件名，
+     * 外加一句「文件本身没发出去」，避免用户以为 ZIP 已经发出去了。
+     */
+    shareTextFor(path: string): string {
+      return (
+        '资产采集离线包已生成：' + this.fileName(path) + '\n' +
+        '注意：这条消息只有文字，ZIP 文件本身没有发出去。' +
+        '要传文件，请在电脑上用数据线拷出手机里的 ZIP；' +
+        '或在手机上点「用其他应用打开」把 ZIP 另存到手机存储后，' +
+        '在微信「+ → 文件」里选取。'
+      )
+    },
+    async copyOnePath(path: string): Promise<void> {
+      try {
+        await createShareGateway().copyPath(path)
+        uni.showToast({ title: '路径已复制', icon: 'success' })
+      } catch (error) {
+        uni.showToast({ title: '复制失败，可长按上方路径手动复制', icon: 'none' })
+      }
+    },
+    /**
+     * 让用户选发送方式，而不是写死「系统分享文件」。
+     * 鸿蒙上微信不接收 zip 的系统分享，必须给多条不依赖该假设的通道。
+     */
+    async chooseSendChannel(): Promise<void> {
+      if (this.exportPaths.length == 0) {
+        uni.showToast({ title: '请先点「导出并发送」', icon: 'none' })
+        return
+      }
+      let index: number = -1
+      try {
+        index = await new Promise<number>((resolve, reject) => {
+          // 回调形参不写类型注解，交给 UTS 按 uni 的 d.ts 推断成
+          // ShowActionSheetSuccess / ShowActionSheetFail。自己定义形状相同的
+          // 命名类型（ActionSheetResult / UniFail）在 Kotlin 侧是另外的类，
+          // 会报 Function1<ActionSheetResult, Unit> 与 ShowActionSheetSuccess 不匹配。
+          uni.showActionSheet({
+            itemList: SEND_ITEMS,
+            success: (res) => resolve(res.tapIndex),
+            // errMsg 在 ArkTS 上缺键可能是 null，直接取 .length 会崩，先判空。
+            fail: (fail) => reject(new Error(
+              fail.errMsg == null || fail.errMsg.length == 0 ? '已取消选择' : fail.errMsg
+            ))
+          })
+        })
+      } catch (error) {
+        uni.showToast({ title: '已取消，可点「重新选择发送方式」重试', icon: 'none' })
+        return
+      }
+      if (index < 0 || index >= SEND_ITEMS.length) {
+        return
+      }
+      if (index == 4) {
+        uni.showToast({ title: 'ZIP 已保存，稍后可在下方复制路径', icon: 'none' })
+        return
+      }
+      if (index != 3 && this.exportPaths.length > 1) {
+        // 系统分享 / 打开文档一次只能处理一个文件，面板会连着弹 N 次，
+        // 提前说一声，不然用户以为卡住了。
+        uni.showToast({
+          title: '共 ' + this.exportPaths.length.toString() + ' 个包，面板会依次弹出',
+          icon: 'none'
+        })
+      }
+
+      const share = createShareGateway()
+      let ok: number = 0
+      let cancelled: number = 0
+      let lastError: string = ''
+
+      // 「复制路径」只写一次剪贴板：多包时逐包复制会互相覆盖，最后只剩一个路径，
+      // 用户按它去文件管理器只能找到一个包。这里把所有路径用换行拼起来一次复制。
+      if (index == 3) {
+        let all: string = ''
+        for (let i: number = 0; i < this.exportPaths.length; i++) {
+          if (i > 0) {
+            all += '\n'
+          }
+          all += this.exportPaths[i]
+        }
+        try {
+          await share.copyPath(all)
+          uni.showToast({
+            title: '已复制 ' + this.exportPaths.length.toString() + ' 个路径',
+            icon: 'success'
+          })
+        } catch (error) {
+          this.exportMessage = '复制路径失败（' + error.toString() + '）。可长按上方路径手动复制。'
+        }
+        return
+      }
+
+      for (let i: number = 0; i < this.exportPaths.length; i++) {
+        const path: string = this.exportPaths[i]
+        try {
+          if (index == 0) {
+            await share.shareFile(path, '资产采集离线包')
+          } else if (index == 1) {
+            await share.shareText(this.shareTextFor(path), '资产采集离线包')
+          } else {
+            await share.openWithSystem(path)
+          }
+          ok += 1
+        } catch (error) {
+          if (isShareCancelled(error)) {
+            // 用户自己关掉了面板，不是失败。既不算成功也不算失败，
+            // 直接给一句中性提示收工，别再劝他「换一种方式再试」。
+            cancelled += 1
+          } else {
+            lastError = error.toString()
+          }
+        }
+      }
+
+      if (cancelled > 0 && ok == 0 && lastError.length == 0) {
+        uni.showToast({ title: '已取消发送，ZIP 仍保存在手机里', icon: 'none' })
+        return
+      }
+      if (ok == this.exportPaths.length) {
+        uni.showToast({ title: '已发起发送', icon: 'success' })
+      } else if (ok > 0) {
+        uni.showToast({ title: '部分包未发送，ZIP 仍在手机里', icon: 'none' })
+      } else {
+        // 系统打不开 ZIP 是常见情况，直接告诉用户换一条通道，不要弹「导出失败」
+        this.exportMessage =
+          '发送未成功（' + lastError + '）。ZIP 已保存在手机上，请点「重新选择发送方式」换用「只发文字说明」或「复制路径」。'
+        uni.showToast({ title: '换一种方式再试', icon: 'none' })
+      }
+    },
+    /**
+     * 列出归档供用户挑选。archiveMessage 先显示条数摘要，
+     * 具体每份的时间/条数放进 actionSheet 的 itemList。
+     */
+    async openArchives(): Promise<void> {
+      let items: ArchiveItem[]
+      try {
+        items = await listArchives()
+      } catch (error) {
+        this.archiveMessage = '读取归档失败：' + error.toString()
+        uni.showToast({ title: '读取归档失败', icon: 'none' })
+        return
+      }
+      if (items.length == 0) {
+        this.archiveMessage = '还没有历史归档。每次导入新清单前会自动留档。'
+        uni.showToast({ title: '没有历史归档', icon: 'none' })
+        return
+      }
+      const labels: string[] = []
+      for (let i: number = 0; i < items.length; i++) {
+        const it: ArchiveItem = items[i]
+        labels.push(
+          it.stamp + '　采集' + it.records.toString() + '条 / 清单' + it.assets.toString() + '行'
+        )
+      }
+      let index: number = -1
+      try {
+        index = await new Promise<number>((resolve, reject) => {
+          uni.showActionSheet({
+            itemList: labels,
+            success: (res) => resolve(res.tapIndex),
+            fail: (fail) => reject(new Error(fail.errMsg == null ? '已取消' : fail.errMsg))
+          })
+        })
+      } catch (error) {
+        return
+      }
+      if (index < 0 || index >= items.length) {
+        return
+      }
+      await this.restoreOne(items[index])
+    },
+    /** 恢复某份归档：先二次确认（会覆盖当前清单），再回填。 */
+    async restoreOne(item: ArchiveItem): Promise<void> {
+      const ok: boolean = await new Promise<boolean>((resolve) => {
+        uni.showModal({
+          title: '恢复归档',
+          content:
+            '将用 ' + item.stamp + ' 的归档替换当前清单和采集数据（' +
+            item.records.toString() + ' 条采集）。当前数据会先自动留档，可再恢复回来。确定继续？',
+          confirmText: '恢复',
+          success: (res) => resolve(res.confirm),
+          fail: () => resolve(false)
+        })
+      })
+      if (!ok) {
+        return
+      }
+      uni.showLoading({ title: '正在恢复' })
+      try {
+        await restoreArchive(item.name)
+        await loadState()
+        this.refresh()
+        uni.hideLoading()
+        this.archiveMessage = '已恢复 ' + item.stamp + ' 的归档（' + item.records.toString() + ' 条采集）'
+        uni.showToast({ title: '恢复成功', icon: 'success' })
+      } catch (error) {
+        uni.hideLoading()
+        this.archiveMessage = '恢复失败：' + error.toString()
+        uni.showToast({ title: '恢复失败', icon: 'none' })
+      }
+    },
+    /**
+     * 是否有未导出的采集数据：当前采集条数大于上次导出水位线就算有。
+     * 只读本地状态，不联网；在 onBackPress 里同步调用需要改成异步预取，
+     * 所以首页 onLoad/onShow 时先算好存进 data。
+     */
+    async refreshUnExported(): Promise<boolean> {
+      try {
+        const state = getState()
+        const current: number = collectedCount(state)
+        const exported: number = await readExportMark()
+        return current > exported
+      } catch (error) {
+        // 读标记失败时宁可提醒，也不要静默放过可能的丢数据
+        return true
+      }
+    },
+    async exportNow(): Promise<void> {
+      const state = getState()
+      if (state.settings.collectorId.length == 0) {
+        uni.showToast({ title: '请先在设置里填写人员代号', icon: 'none' })
+        return
+      }
+      if (state.assets.length == 0) {
+        uni.showToast({ title: '还没有导入资产清单', icon: 'none' })
+        return
+      }
+      uni.showLoading({ title: '正在打包' })
+      this.exportMessage = ''
+      try {
+        await saveState(state)
+        const photos: PhotoFile[] = await this.collectPhotoFiles()
+        const pkgs = buildExportPackages(state, photos, nowStamp(), DEFAULT_MAX_RECORDS)
+        const files = createFileGateway()
+        const paths: string[] = await exportPackages(pkgs, files, sandboxRoot())
+        // 导出成功即记下水位线：退出提醒据此判断「这批采集已经导出过」。
+        // 必须写在这里（ZIP 落盘成功之后），不能提前，否则提醒会漏报。
+        await writeExportMark(collectedCount(state))
+        // 自动备份到公共目录：设置过目录才写；失败只提示，不影响沙箱 ZIP 与发送流程。
+        const backupDir: string = await savedDirUri()
+        let backupNote: string = ''
+        if (backupDir.length > 0) {
+          let ok: number = 0
+          let failed: string = ''
+          for (let i: number = 0; i < pkgs.length; i++) {
+            try {
+              await writeToPublicDir(pkgs[i].zipName, pkgs[i].zipBytes)
+              ok += 1
+            } catch (backupError) {
+              failed = backupError.toString()
+            }
+          }
+          backupNote = ok > 0
+            ? '；已自动备份 ' + ok.toString() + ' 个到公共目录'
+            : '；公共目录备份失败（' + failed + '）'
+        }
+        uni.hideLoading()
+        this.exportPaths = paths
+        this.exportMessage = '已生成 ' + paths.length.toString() + ' 个 ZIP，保存在手机里，请选择发送方式' + backupNote
+        if (this.missingPhotos > 0) {
+          this.exportMessage =
+            this.exportMessage + '；另有 ' + this.missingPhotos.toString() + ' 张照片文件已不在本机，未打包'
+        }
+        uni.showToast({
+          title: this.missingPhotos > 0 ? '已生成 ZIP，有照片缺失' : '已生成 ZIP',
+          icon: this.missingPhotos > 0 ? 'none' : 'success'
+        })
+        await this.chooseSendChannel()
+      } catch (error) {
+        uni.hideLoading()
+        this.exportMessage = '导出失败：' + error.toString()
+        uni.showToast({ title: '导出失败', icon: 'none' })
+      }
+    }
+  }
+}
+</script>
+
+<style>
+.page {
+  padding: 16px;
+  background-color: #f4f5f7;
+}
+.card {
+  padding: 16px;
+  margin-bottom: 12px;
+  background-color: #ffffff;
+  border-radius: 12px;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #e3e6eb;
+}
+.title {
+  font-size: 20px;
+  font-weight: bold;
+  color: #1a1a1a;
+}
+.meta {
+  margin-top: 8px;
+  font-size: 13px;
+  color: #5c6370;
+}
+.bar-wrap {
+  margin-top: 12px;
+}
+.hint {
+  margin-top: 10px;
+  font-size: 12px;
+  color: #8a9099;
+  line-height: 18px;
+}
+.paths {
+  margin-top: 12px;
+}
+.path-row {
+  padding: 10px 0;
+  border-bottom-width: 1px;
+  border-bottom-style: solid;
+  border-bottom-color: #f0f1f3;
+}
+.path-name {
+  font-size: 13px;
+  font-weight: bold;
+  color: #1a1a1a;
+}
+.path-value {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #8a9099;
+}
+.primary {
+  margin-top: 10px;
+  background-color: #1a6dff;
+  color: #ffffff;
+  border-radius: 8px;
+  font-size: 15px;
+}
+.secondary {
+  margin-top: 10px;
+  background-color: #f2f3f5;
+  color: #1a1a1a;
+  border-radius: 8px;
+  font-size: 15px;
+}
+.ghost {
+  margin-top: 8px;
+  background-color: #ffffff;
+  color: #1a6dff;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #1a6dff;
+  border-radius: 8px;
+  font-size: 13px;
+}
+.small {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.export {
+  background-color: #1f9d55;
+  color: #ffffff;
+  border-radius: 8px;
+  font-size: 15px;
+}
+</style>

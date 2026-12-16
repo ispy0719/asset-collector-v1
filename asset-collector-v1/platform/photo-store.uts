@@ -1,0 +1,72 @@
+import { savePickedPhotos } from '../core/photo-save.uts'
+import { ensureDir } from '../core/platform.uts'
+import type { PickSource } from '../core/platform.uts'
+import type { PhotoFile } from '../core/export-package.uts'
+import { createCameraGateway, createFileGateway, sandboxRoot } from './uni-adapters.uts'
+
+const PHOTO_DIR: string = '/photos'
+
+/** 照片目录的绝对路径，详情页拿它拼缩略图 src。 */
+export function photoDirPath(): string {
+  return sandboxRoot() + PHOTO_DIR
+}
+
+function photoPath(name: string): string {
+  return photoDirPath() + '/' + name
+}
+
+/**
+ * 取照片并立刻落到 App 沙箱，返回可直接写进采集记录的文件名和字节。
+ *
+ * 目录必须先建：平台的 writeFile 不会建父目录，之前用「写一个 .keep 占位文件」
+ * 间接建目录的做法在鸿蒙上无效，真机点「✅」后就是 writeFile:fail No such file，
+ * 照片存不下来、记录也就写不进去。
+ *
+ * source='camera' 时只可能拿到 1 张；'album' 可多选，一次存多张。
+ */
+export async function captureAndSave(
+  quality: 'normal' | 'high',
+  source: PickSource,
+  count: number,
+  code: string,
+  assetCode: string,
+  importRow: number,
+  existingNames: string[],
+  duplicateCode: boolean
+): Promise<PhotoFile[]> {
+  const camera = createCameraGateway(quality)
+  const files = createFileGateway()
+  const tempPaths: string[] = await camera.pick(source, count)
+  if (tempPaths.length == 0) {
+    throw new Error('没有选到照片')
+  }
+  await ensureDir(files, photoDirPath())
+  return savePickedPhotos(
+    files,
+    photoDirPath(),
+    tempPaths,
+    code,
+    assetCode,
+    importRow,
+    existingNames,
+    duplicateCode
+  )
+}
+
+export async function photoExists(fileName: string): Promise<boolean> {
+  const files = createFileGateway()
+  return files.exists(photoPath(fileName))
+}
+
+export async function readPhotoBytes(fileName: string): Promise<Uint8Array> {
+  const files = createFileGateway()
+  return files.read(photoPath(fileName))
+}
+
+export async function removePhotoFile(fileName: string): Promise<void> {
+  const files = createFileGateway()
+  const path: string = photoPath(fileName)
+  if (await files.exists(path)) {
+    await files.remove(path)
+  }
+}

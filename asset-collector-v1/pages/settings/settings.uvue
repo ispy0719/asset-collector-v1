@@ -1,0 +1,295 @@
+<template>
+  <!-- 鸿蒙 App 是 VDOM 模式、页面本身不滚；最外层必须 scroll-view + 内联 flex:1。 -->
+  <scroll-view style="flex:1">
+  <view class="page">
+    <view class="card">
+      <text class="section">人员代号</text>
+      <text class="hint">每台手机一个唯一代号，例如 A、B、team_2。导出包和照片目录都会带上它，合并时用来区分采集人。</text>
+      <input class="input" :value="collectorId" @input="onCollectorInput" @blur="onCollectorBlur" placeholder="例如 A-01" />
+      <text v-if="errorText.length > 0" class="error">{{ errorText }}</text>
+      <button class="primary" @click="saveCollectorId">保存人员代号</button>
+    </view>
+
+    <view class="card">
+      <text class="section">拍照质量</text>
+      <view class="row">
+        <view :class="quality == 'normal' ? 'chip active' : 'chip'" @click="setQuality('normal')">
+          <text class="chip-text">普通</text>
+        </view>
+        <view :class="quality == 'high' ? 'chip active' : 'chip'" @click="setQuality('high')">
+          <text class="chip-text">高清</text>
+        </view>
+      </view>
+      <text class="hint">高清更清楚，但 ZIP 会更大，微信转发更容易超限。资产多时建议用普通。</text>
+    </view>
+
+    <view class="card">
+      <text class="section">连续扫码</text>
+      <view class="row between">
+        <text class="hint">拍完一张后自动回到扫码页，适合流水式盘点。</text>
+        <switch :checked="continuousScan" @change="onToggleContinuous" />
+      </view>
+    </view>
+
+    <view class="card">
+      <text class="section">自动备份到公共目录</text>
+      <text class="hint">设置一次后，每次「导出并发送」都会自动把 ZIP 另存一份到该目录，文件管理器里能直接看到。清除 App 数据也不会丢这份。目录授权有时效，失效后重新设置即可。</text>
+      <text class="meta">当前目录：{{ dirStatusText }}</text>
+      <button class="secondary" @click="chooseBackupDir">设置/更换备份目录</button>
+      <button v-if="dirUri.length > 0" class="ghost small" @click="clearBackupDir">取消自动备份</button>
+    </view>
+
+    <view class="card">
+      <text class="section">关于</text>
+      <text class="meta">版本 {{ version }}</text>
+      <text class="meta">数据全部保存在本机 App 沙箱，不联网、不上传。</text>
+    </view>
+  </view>
+  </scroll-view>
+</template>
+
+<script lang="uts">
+import { APP_VERSION } from '../../core/version.uts'
+import { getState, setState } from '../../core/session.uts'
+import { collectorIdError, setCollectorId } from '../../core/store.uts'
+import type { AppState, PhotoQuality } from '../../core/store.uts'
+import { toHalfWidthAscii } from '../../core/text.uts'
+import { loadState, saveState } from '../../platform/persist.uts'
+import { clearDirUri, pickPublicDir, savedDirUri } from '../../platform/public-dir.uts'
+import { dlog } from '../../platform/dlog.uts'
+
+export default {
+  data() {
+    return {
+      collectorId: '',
+      quality: 'normal' as PhotoQuality,
+      continuousScan: false,
+      errorText: '',
+      version: APP_VERSION,
+      dirUri: '',
+      dirMessage: '',
+      dirStatusText: '未设置（导出仍只保存在 App 沙箱）'
+    }
+  },
+  onLoad() {
+    this.reload()
+  },
+  onShow() {
+    // 目录授权可能在系统设置里被撤销，每次进设置页都重新确认一次
+    this.refreshDir()
+  },
+  methods: {
+    /** 从沙箱读回已保存的目录授权 uri，更新界面状态。 */
+    async refreshDir(): Promise<void> {
+      try {
+        this.dirUri = await savedDirUri()
+      } catch (error) {
+        this.dirUri = ''
+      }
+      this.dirStatusText = this.dirUri.length > 0
+        ? '已设置自动备份目录'
+        : '未设置（导出仍只保存在 App 沙箱）'
+    },
+    /** 拉起系统目录选择器授权；取消不提示，真失败才提示。 */
+    chooseBackupDir(): void {
+      pickPublicDir((uri: string, error: string) => {
+        if (error == 'CANCEL') {
+          return
+        }
+        if (error.length > 0) {
+          this.dirMessage = error
+          uni.showToast({ title: '设置失败：' + error, icon: 'none' })
+          return
+        }
+        this.dirUri = uri
+        this.dirMessage = ''
+        this.dirStatusText = '已设置自动备份目录'
+        uni.showToast({ title: '已设置自动备份目录', icon: 'success' })
+      })
+    },
+    /** 取消自动备份：只清本地记录，系统授权留着也无害。 */
+    async clearBackupDir(): Promise<void> {
+      try {
+        await clearDirUri()
+        this.dirUri = ''
+        this.dirStatusText = '未设置（导出仍只保存在 App 沙箱）'
+        uni.showToast({ title: '已取消自动备份', icon: 'success' })
+      } catch (error) {
+        uni.showToast({ title: '取消失败', icon: 'none' })
+      }
+    },
+    /**
+     * 输入框不用 v-model：5.38 的 VDOM 模式下 v-model 在部分输入法提交后不回写 data，
+     * 表现为输入框里看着是 A1、点保存却报「只能使用字母…」。改成事件显式赋值更稳。
+     * 顺带把全角字符转半角，免得中文输入法把 `-` 打成 `－` 直接卡住保存。
+     *
+     * 事件类型必须用框架自带的 UniInputEvent：自定义 `{ detail: { value } }` 结构对不上
+     * Kotlin 侧的 UniInputEvent，编译能过但运行时监听根本不会挂上，表现为「输入框有字、
+     * data 里永远是空字符串、点保存报不能为空」。
+     */
+    onCollectorInput(event: UniInputEvent) {
+      this.collectorId = toHalfWidthAscii(event.detail.value)
+      dlog('[input] value=[' + event.detail.value + '] -> [' + this.collectorId + ']')
+      if (this.errorText.length > 0) {
+        this.errorText = ''
+      }
+    },
+    /** blur 是 UniInputBlurEvent，和 input 不是同一个类，不能共用一个处理函数。 */
+    onCollectorBlur(event: UniInputBlurEvent) {
+      const next: string = toHalfWidthAscii(event.detail.value)
+      if (next != this.collectorId) {
+        this.collectorId = next
+      }
+    },
+    async reload() {
+      try {
+        await loadState()
+      } catch (error) {
+        console.log('读取本地状态失败：' + error.toString())
+      }
+      const state: AppState = getState()
+      dlog('[settings] reload collectorId=[' + state.settings.collectorId + ']')
+      this.collectorId = state.settings.collectorId
+      this.quality = state.settings.photoQuality
+      this.continuousScan = state.settings.continuousScan
+    },
+    async saveCollectorId() {
+      const error: string | null = collectorIdError(this.collectorId)
+      dlog('[save] id=[' + this.collectorId + '] err=' + (error == null ? 'none' : error))
+      if (error != null) {
+        this.errorText = error
+        return
+      }
+      this.errorText = ''
+      try {
+        const next: AppState = setCollectorId(getState(), this.collectorId)
+        setState(next)
+        await saveState(next)
+        dlog('[save] 已写入 collectorId=' + next.settings.collectorId)
+        uni.showToast({ title: '已保存', icon: 'success' })
+      } catch (caught) {
+        this.errorText = caught.toString()
+        dlog('[save] 失败 ' + caught.toString())
+      }
+    },
+    async setQuality(value: PhotoQuality) {
+      const state: AppState = getState()
+      const next: AppState = {
+        schemaVersion: state.schemaVersion,
+        assets: state.assets,
+        records: state.records,
+        changes: state.changes,
+        settings: {
+          collectorId: state.settings.collectorId,
+          photoQuality: value,
+          continuousScan: state.settings.continuousScan
+        },
+        archivedAt: state.archivedAt,
+        columns: state.columns
+      }
+      this.quality = value
+      setState(next)
+      await saveState(next)
+    },
+    async onToggleContinuous(event: UniSwitchChangeEvent) {
+      const value: boolean = event.detail.value
+      const state: AppState = getState()
+      const next: AppState = {
+        schemaVersion: state.schemaVersion,
+        assets: state.assets,
+        records: state.records,
+        changes: state.changes,
+        settings: {
+          collectorId: state.settings.collectorId,
+          photoQuality: state.settings.photoQuality,
+          continuousScan: value
+        },
+        archivedAt: state.archivedAt,
+        columns: state.columns
+      }
+      this.continuousScan = value
+      setState(next)
+      await saveState(next)
+    }
+  }
+}
+</script>
+
+<style>
+.page {
+  padding: 16px;
+  background-color: #f4f5f7;
+}
+.card {
+  padding: 16px;
+  margin-bottom: 12px;
+  background-color: #ffffff;
+  border-radius: 12px;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #e3e6eb;
+}
+.section {
+  font-size: 15px;
+  font-weight: bold;
+  color: #1a1a1a;
+}
+.hint {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #8a9099;
+  line-height: 18px;
+}
+.meta {
+  margin-top: 6px;
+  font-size: 12px;
+  color: #5c6370;
+}
+.error {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #d9363e;
+}
+.input {
+  margin-top: 10px;
+  height: 40px;
+  background-color: #f7f8fa;
+  border-radius: 8px;
+  padding-left: 10px;
+  padding-right: 10px;
+  font-size: 15px;
+  color: #1a1a1a;
+}
+.row {
+  flex-direction: row;
+  margin-top: 10px;
+}
+.between {
+  justify-content: space-between;
+  align-items: center;
+}
+.chip {
+  padding: 8px 18px;
+  margin-right: 8px;
+  background-color: #f2f3f5;
+  border-radius: 8px;
+  border-width: 1px;
+  border-style: solid;
+  border-color: #e3e6eb;
+}
+.active {
+  background-color: #e8f0ff;
+  border-color: #1a6dff;
+}
+.chip-text {
+  font-size: 14px;
+  color: #1a1a1a;
+}
+.primary {
+  margin-top: 12px;
+  background-color: #1a6dff;
+  color: #ffffff;
+  border-radius: 8px;
+  font-size: 15px;
+}
+</style>

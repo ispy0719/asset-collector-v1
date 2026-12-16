@@ -1,0 +1,404 @@
+import type { ImportedAsset } from './importer.uts'
+import { CANONICAL_COLUMNS } from './importer.uts'
+import { charCode } from './chars.uts'
+
+// 新增 columns 字段后仍保持 1：老 state.json 反序列化时自动补默认列，无需迁移。
+export const SCHEMA_VERSION: number = 1
+export const COLLECTOR_ID_MAX_LENGTH: number = 20
+
+export type FieldChange = {
+  importRow: number
+  field: string
+  before: string
+  after: string
+  changedAt: string
+  collectorId: string
+}
+
+export type PhotoRef = {
+  importRow: number
+  fileName: string
+  takenAt: string
+}
+
+export type CollectionRecord = {
+  importRow: number
+  status: '未采集' | '已采集'
+  photos: PhotoRef[]
+  collectedAt: string | null
+  remark: string
+}
+
+export type PhotoQuality = 'normal' | 'high'
+
+export type Settings = {
+  collectorId: string
+  photoQuality: PhotoQuality
+  continuousScan: boolean
+}
+
+export type AppState = {
+  schemaVersion: number
+  assets: ImportedAsset[]
+  records: CollectionRecord[]
+  changes: FieldChange[]
+  settings: Settings
+  archivedAt: string | null
+  /** 本次导入文件的真实表头列顺序，贯穿详情页渲染与「资产清单_更新.csv」导出。 */
+  columns: string[]
+}
+
+/**
+ * 人员代号规则：1–20 个字符，只允许字母、数字、下划线和短横线。
+ * 不允许空格、斜杠和中文，避免导出文件名与合并脚本识别出歧义。
+ */
+export function collectorIdError(value: string): string | null {
+  const trimmed: string = value.trim()
+  if (trimmed.length == 0) {
+    return '人员代号不能为空'
+  }
+  if (trimmed.length > COLLECTOR_ID_MAX_LENGTH) {
+    return '人员代号不能超过 ' + COLLECTOR_ID_MAX_LENGTH.toString() + ' 个字符'
+  }
+  if (trimmed != value) {
+    return '人员代号首尾不能有空格'
+  }
+  for (let i: number = 0; i < value.length; i++) {
+    const c: number = charCode(value, i)
+    const isDigit: boolean = c >= 48 && c <= 57
+    const isUpper: boolean = c >= 65 && c <= 90
+    const isLower: boolean = c >= 97 && c <= 122
+    const isDash: boolean = c == 45
+    const isUnderscore: boolean = c == 95
+    if (!(isDigit || isUpper || isLower || isDash || isUnderscore)) {
+      return '人员代号只能使用字母、数字、下划线或短横线'
+    }
+  }
+  return null
+}
+
+export function createEmptyState(): AppState {
+  const settings: Settings = {
+    collectorId: '',
+    photoQuality: 'normal',
+    continuousScan: false
+  }
+  const state: AppState = {
+    schemaVersion: SCHEMA_VERSION,
+    assets: [],
+    records: [],
+    changes: [],
+    settings,
+    archivedAt: null,
+    columns: CANONICAL_COLUMNS.slice()
+  }
+  return state
+}
+
+function copyState(state: AppState): AppState {
+  const next: AppState = {
+    schemaVersion: state.schemaVersion,
+    assets: state.assets,
+    records: state.records,
+    changes: state.changes,
+    settings: state.settings,
+    archivedAt: state.archivedAt,
+    columns: state.columns
+  }
+  return next
+}
+
+export function setCollectorId(state: AppState, value: string): AppState {
+  const error: string | null = collectorIdError(value)
+  if (error != null) {
+    throw new Error(error)
+  }
+  const next: AppState = copyState(state)
+  next.settings = {
+    collectorId: value,
+    photoQuality: state.settings.photoQuality,
+    continuousScan: state.settings.continuousScan
+  }
+  return next
+}
+
+/** 导入新台账时替换列模型；老状态没有 columns 时由反序列化补默认列。 */
+export function setColumns(state: AppState, columns: string[]): AppState {
+  const next: AppState = copyState(state)
+  next.columns = columns.slice()
+  return next
+}
+
+export function addChange(state: AppState, change: FieldChange): AppState {
+  const next: AppState = copyState(state)
+  const changes: FieldChange[] = []
+  for (let i: number = 0; i < state.changes.length; i++) {
+    changes.push(state.changes[i])
+  }
+  changes.push(change)
+  next.changes = changes
+  return next
+}
+
+export function addPhoto(state: AppState, importRow: number, photo: PhotoRef): AppState {
+  const next: AppState = copyState(state)
+  const records: CollectionRecord[] = []
+  let found: boolean = false
+
+  for (let i: number = 0; i < state.records.length; i++) {
+    const record: CollectionRecord = state.records[i]
+    if (record.importRow != importRow) {
+      records.push(record)
+      continue
+    }
+    found = true
+    const photos: PhotoRef[] = []
+    for (let p: number = 0; p < record.photos.length; p++) {
+      photos.push(record.photos[p])
+    }
+    photos.push(photo)
+    records.push({
+      importRow: record.importRow,
+      status: '已采集',
+      photos,
+      collectedAt: record.collectedAt == null ? photo.takenAt : record.collectedAt,
+      remark: record.remark
+    } as CollectionRecord)
+  }
+
+  if (!found) {
+    records.push({
+      importRow,
+      status: '已采集',
+      photos: [photo],
+      collectedAt: photo.takenAt,
+      remark: ''
+    } as CollectionRecord)
+  }
+
+  next.records = records
+  return next
+}
+
+/**
+ * 删掉某一行的一张照片。删光了就退回「未采集」，但保留 remark。
+ * collectedAt 只在第一次拍照时写过，删光后要清空，否则首页/记录页会把
+ * 一个没有照片的行算成今天采集过。
+ */
+export function removePhoto(state: AppState, importRow: number, fileName: string): AppState {
+  const next: AppState = copyState(state)
+  const records: CollectionRecord[] = []
+  for (let i: number = 0; i < state.records.length; i++) {
+    const record: CollectionRecord = state.records[i]
+    if (record.importRow != importRow) {
+      records.push(record)
+      continue
+    }
+    const photos: PhotoRef[] = []
+    for (let p: number = 0; p < record.photos.length; p++) {
+      if (record.photos[p].fileName != fileName) {
+        photos.push(record.photos[p])
+      }
+    }
+    if (photos.length == record.photos.length) {
+      // 这张本来就不在这个记录里，原样保留
+      records.push(record)
+      continue
+    }
+    records.push({
+      importRow: record.importRow,
+      status: photos.length > 0 ? '已采集' : '未采集',
+      photos,
+      collectedAt: photos.length > 0 ? record.collectedAt : null,
+      remark: record.remark
+    } as CollectionRecord)
+  }
+  next.records = records
+  return next
+}
+
+export function removeRecord(state: AppState, importRow: number): AppState {
+  const next: AppState = copyState(state)
+  const records: CollectionRecord[] = []
+  for (let i: number = 0; i < state.records.length; i++) {
+    if (state.records[i].importRow != importRow) {
+      records.push(state.records[i])
+    }
+  }
+  next.records = records
+  return next
+}
+
+/**
+ * 写采集备注。备注属于采集记录，不写回资产原表的「备注」列。
+ * 还没有记录时（只填备注没拍照）也建一条 status='未采集' 的记录装它，
+ * 否则用户敲完字点保存就白丢了；这一行不算已采集，统计口径不受影响。
+ */
+export function setRecordRemark(state: AppState, importRow: number, remark: string): AppState {
+  const next: AppState = copyState(state)
+  const records: CollectionRecord[] = []
+  let found: boolean = false
+  for (let i: number = 0; i < state.records.length; i++) {
+    const record: CollectionRecord = state.records[i]
+    if (record.importRow != importRow) {
+      records.push(record)
+      continue
+    }
+    found = true
+    if (record.remark == remark) {
+      records.push(record)
+      continue
+    }
+    records.push({
+      importRow: record.importRow,
+      status: record.status,
+      photos: record.photos,
+      collectedAt: record.collectedAt,
+      remark
+    } as CollectionRecord)
+  }
+  if (!found && remark.length > 0) {
+    records.push({
+      importRow,
+      status: '未采集',
+      photos: [] as PhotoRef[],
+      collectedAt: null,
+      remark
+    } as CollectionRecord)
+  }
+  next.records = records
+  return next
+}
+
+/**
+ * 写采集备注并同步记一条变更：采集备注是现场手输的信息，和资产字段一样需要留痕，
+ * 这样记录页「有改动」能筛出它，「资产清单_变更.csv」也有前后值可核对。
+ * 采集时间由点保存自动生成，不产生变更——否则所有拍过照的行都会变成「有改动」。
+ */
+export function setRecordRemarkWithChange(
+  state: AppState,
+  importRow: number,
+  remark: string,
+  at: string,
+  collectorId: string
+): AppState {
+  const rec: CollectionRecord | null = findRecord(state, importRow)
+  const before: string = rec == null ? '' : rec.remark
+  if (before == remark) {
+    return state
+  }
+  let next: AppState = setRecordRemark(state, importRow, remark)
+  next = addChange(next, {
+    importRow,
+    field: '采集备注',
+    before,
+    after: remark,
+    changedAt: at,
+    collectorId
+  } as FieldChange)
+  return next
+}
+
+/**
+ * 写采集时间。只有已经存在的记录才更新——没有照片的行不该拥有采集时间，
+ * 否则首页「今日已采集」会把这些空行算进去。
+ */
+export function setRecordCollectedAt(state: AppState, importRow: number, at: string): AppState {
+  const next: AppState = copyState(state)
+  const records: CollectionRecord[] = []
+  for (let i: number = 0; i < state.records.length; i++) {
+    const record: CollectionRecord = state.records[i]
+    if (record.importRow != importRow || record.collectedAt == at) {
+      records.push(record)
+      continue
+    }
+    records.push({
+      importRow: record.importRow,
+      status: record.status,
+      photos: record.photos,
+      collectedAt: at,
+      remark: record.remark
+    } as CollectionRecord)
+  }
+  next.records = records
+  return next
+}
+
+/** 归档：保留历史变更与记录，清空当前活动清单。 */
+export function archiveActive(state: AppState, archivedAt: string): AppState {
+  const next: AppState = copyState(state)
+  next.archivedAt = archivedAt
+  next.assets = []
+  return next
+}
+
+/** 替换某一行的字段，并把这一批变更追加到变更记录。 */
+export function replaceAssetFields(
+  state: AppState,
+  importRow: number,
+  fields: Record<string, string>,
+  changes: FieldChange[]
+): AppState {
+  const next: AppState = copyState(state)
+  const assets: ImportedAsset[] = []
+  for (let i: number = 0; i < state.assets.length; i++) {
+    const asset: ImportedAsset = state.assets[i]
+    if (asset.importRow == importRow) {
+      assets.push({ importRow: asset.importRow, code: asset.code, fields })
+    } else {
+      assets.push(asset)
+    }
+  }
+  next.assets = assets
+  const merged: FieldChange[] = []
+  for (let i: number = 0; i < state.changes.length; i++) {
+    merged.push(state.changes[i])
+  }
+  for (let i: number = 0; i < changes.length; i++) {
+    merged.push(changes[i])
+  }
+  next.changes = merged
+  return next
+}
+
+export function findAsset(state: AppState, importRow: number): ImportedAsset | null {
+  for (let i: number = 0; i < state.assets.length; i++) {
+    if (state.assets[i].importRow == importRow) {
+      return state.assets[i]
+    }
+  }
+  return null
+}
+
+/** 同一财政编号在清单里出现的次数，用于判断照片名是否要加资产编号后缀。 */
+export function countSameCode(state: AppState, code: string): number {
+  if (code.length == 0) {
+    return 1
+  }
+  let count: number = 0
+  for (let i: number = 0; i < state.assets.length; i++) {
+    if (state.assets[i].code == code) {
+      count += 1
+    }
+  }
+  return count
+}
+
+export function findRecord(state: AppState, importRow: number): CollectionRecord | null {
+  for (let i: number = 0; i < state.records.length; i++) {
+    if (state.records[i].importRow == importRow) {
+      return state.records[i]
+    }
+  }
+  return null
+}
+
+export function countChangesFor(state: AppState, importRow: number): number {
+  let count: number = 0
+  for (let i: number = 0; i < state.changes.length; i++) {
+    if (state.changes[i].importRow == importRow) {
+      count += 1
+    }
+  }
+  return count
+}

@@ -1,0 +1,227 @@
+/**
+ * 自动备份到公共目录。
+ *
+ * 为什么单独一层：FileSystemManager 只能写应用沙箱，够不到公共目录；
+ * 而沙箱在「清除数据 / 覆盖安装」时会一起没——这正是之前丢数据的根因。
+ * 要写到用户在文件管理器里能看到的公共目录，只能走各平台原生授权。
+ *
+ * 设计取舍（刻意保守，避免把主流程拖垮）：
+ *  - 用户只授权一次目录，授权 uri 存沙箱；以后每次导出自动往这里另存一份 ZIP。
+ *  - 授权 / 写入任何一步失败，都只是「自动备份没做成」，原来的沙箱 ZIP 照常生成，
+ *    界面给出提示即可，绝不 throw 打断导出。
+ *  - 各平台代码包在 #ifdef 里，未支持的平台走统一降级分支。
+ */
+import { createFileGateway, sandboxRoot } from './uni-adapters.uts'
+import { utf8Decode, utf8Encode } from '../core/zip-store.uts'
+import { dlog } from './dlog.uts'
+
+const DIR_URI_FILE: string = '/public_dir_uri.txt'
+
+// #ifdef APP-ANDROID
+import Intent from 'android.content.Intent'
+import Uri from 'android.net.Uri'
+import DocumentsContract from 'android.provider.DocumentsContract'
+import OutputStream from 'java.io.OutputStream'
+// #endif
+
+// #ifdef APP-HARMONY
+import { picker } from '@kit.CoreFileKit'
+import { fileIo } from '@kit.CoreFileKit'
+import { fileShare } from '@kit.CoreFileKit'
+// #endif
+
+const PICK_DIR_REQUEST_CODE: number = 20021
+
+let pendingDirCallback: ((uri: string, error: string) => void) | null = null
+let dirHandlerRegistered: boolean = false
+
+function uriFilePath(): string {
+  return sandboxRoot() + DIR_URI_FILE
+}
+
+/** 读取已保存的公共目录授权 uri；没设置过返回空串。 */
+export async function savedDirUri(): Promise<string> {
+  const files = createFileGateway()
+  const path: string = uriFilePath()
+  if (!(await files.exists(path))) {
+    return ''
+  }
+  try {
+    return utf8Decode(await files.read(path)).trim()
+  } catch (error) {
+    dlog('[public-dir] 读取目录授权失败：' + error.toString())
+    return ''
+  }
+}
+
+async function saveDirUri(uri: string): Promise<void> {
+  const files = createFileGateway()
+  await files.write(uriFilePath(), utf8Encode(uri))
+}
+
+/** 清除已保存的目录授权（用户想换目录时先清）。 */
+export async function clearDirUri(): Promise<void> {
+  const files = createFileGateway()
+  const path: string = uriFilePath()
+  if (await files.exists(path)) {
+    await files.remove(path)
+  }
+}
+
+/**
+ * 拉起系统目录选择器，成功后回调 (uri, '')，取消回调 ('', 'CANCEL')，
+ * 失败回调 ('', 原因)。uri 由各平台原生层负责持久化授权后给出。
+ */
+export function pickPublicDir(callback: (uri: string, error: string) => void): void {
+  // #ifdef APP-ANDROID
+  const activity = UTSAndroid.getUniActivity()
+  if (activity == null) {
+    callback('', '拿不到安卓界面上下文')
+    return
+  }
+  pendingDirCallback = callback
+  if (!dirHandlerRegistered) {
+    dirHandlerRegistered = true
+    UTSAndroid.onAppActivityResult((requestCode: Int, resultCode: Int, data: Intent | null) => {
+      if (requestCode.toInt() != PICK_DIR_REQUEST_CODE.toInt()) {
+        return
+      }
+      const cb = pendingDirCallback
+      pendingDirCallback = null
+      if (cb == null) {
+        return
+      }
+      if (resultCode != -1 || data == null || data.getData() == null) {
+        cb('', 'CANCEL')
+        return
+      }
+      const uri = data.getData() as Uri
+      const uriText: string = uri.toString()
+      try {
+        // 必须 takePersistableUriPermission，否则 App 重启后这个 uri 读写权限失效
+        const flags: Int = Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        activity.getContentResolver().takePersistableUriPermission(uri, flags)
+      } catch (error) {
+        cb('', '保存目录权限失败：' + error.toString())
+        return
+      }
+      saveDirUri(uriText).then(() => cb(uriText, ''))
+    })
+  }
+  const intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+  intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+  intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+  intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+  activity.startActivityForResult(intent, PICK_DIR_REQUEST_CODE.toInt())
+  // #endif
+  // #ifdef APP-HARMONY
+  // 鸿蒙的 DocumentViewPicker.select 选目录，fileShare 持久化授权。
+  // 回调风格与安卓一致，界面层无需区分平台。
+  try {
+    const options = new picker.DocumentSelectOptions()
+    // 不指定 FOLDER 时选择器按「选文件」打开，返回的是文件 uri，没法当备份目录用
+    options.selectMode = picker.DocumentSelectMode.FOLDER
+    const context = UTSHarmony.getUIAbilityContext()
+    const docPicker = new picker.DocumentViewPicker(context)
+    docPicker.select(options).then((uris: string[]) => {
+      if (uris == null || uris.length == 0) {
+        callback('', 'CANCEL')
+        return
+      }
+      const uriText: string = uris[0]
+      try {
+        // persistPermission 要的是 PolicyInfo 数组（不是 uri 字符串数组），
+        // 且 module.json5 必须声明 ohos.permission.FILE_ACCESS_PERSIST，否则报 201/401。
+        const policy: fileShare.PolicyInfo = {
+          uri: uriText,
+          operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE
+        }
+        fileShare.persistPermission([policy]).then(() => {
+          saveDirUri(uriText).then(() => {
+            callback(uriText, '')
+          }).catch((error) => {
+            callback('', '保存目录路径失败：' + error.toString())
+          })
+        }).catch((error) => {
+          callback('', '保存目录权限失败：' + error.toString())
+        })
+      } catch (error) {
+        callback('', '保存目录失败：' + error.toString())
+      }
+    }).catch((error) => {
+      const msg: string = error == null ? '' : error.toString()
+      callback('', msg.toLowerCase().indexOf('cancel') >= 0 ? 'CANCEL' : msg)
+    })
+  } catch (error) {
+    callback('', error.toString())
+  }
+  // #endif
+  // #ifndef APP-ANDROID
+  // #ifndef APP-HARMONY
+  callback('', '当前平台不支持自动备份到公共目录')
+  // #endif
+  // #endif
+}
+
+/**
+ * 把一个 ZIP 写进已授权的公共目录。成功 resolve()，失败 throw（由调用方降级处理）。
+ * 文件名只取 basename，不接受路径，避免误拼出目录穿越地址。
+ */
+export async function writeToPublicDir(name: string, bytes: Uint8Array): Promise<void> {
+  const uriText: string = await savedDirUri()
+  if (uriText.length == 0) {
+    throw new Error('还没有设置自动备份目录')
+  }
+  // #ifdef APP-ANDROID
+  const activity = UTSAndroid.getUniActivity()
+  if (activity == null) {
+    throw new Error('拿不到安卓界面上下文')
+  }
+  const treeUri = Uri.parse(uriText)
+  const resolver = activity.getContentResolver()
+  const parentId: string = DocumentsContract.getTreeDocumentId(treeUri)
+  const childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+  // createDocument 会处理同名：重复创建返回的是新文件，不会覆盖旧备份。
+  const fileUri = DocumentsContract.createDocument(
+    resolver,
+    childrenUri,
+    'application/zip',
+    name
+  )
+  if (fileUri == null) {
+    throw new Error('在公共目录创建文件失败')
+  }
+  const out: OutputStream | null = resolver.openOutputStream(fileUri)
+  if (out == null) {
+    throw new Error('打开公共目录文件失败')
+  }
+  try {
+    // Uint8Array 的底层 ArrayBuffer 转成本地 ByteBuffer，再取其 byte[] 写入。
+    const buffer = bytes.buffer as ArrayBuffer
+    const byteBuffer = buffer.toByteBuffer()
+    const raw = byteBuffer.array()
+    out.write(raw)
+    out.flush()
+  } finally {
+    out.close()
+  }
+  dlog('[public-dir] 已写公共目录：' + name + ' ' + bytes.length.toString() + 'B')
+  // #endif
+  // #ifdef APP-HARMONY
+  // 目录 uri 指向一个文件夹，文件 uri = 目录 uri + '/' + 文件名。
+  const fileUri: string = uriText + '/' + name
+  const file = fileIo.openSync(fileUri, fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNCATED)
+  try {
+    const buf = bytes.buffer as ArrayBuffer
+    fileIo.writeSync(file.fd, buf)
+  } finally {
+    fileIo.closeSync(file)
+  }
+  dlog('[public-dir] 已写公共目录：' + name + ' ' + bytes.length.toString() + 'B')
+  // #endif
+  // #ifndef APP-ANDROID
+  // #ifndef APP-HARMONY
+  throw new Error('当前平台不支持自动备份到公共目录')
+  // #endif
+  // #endif
+}

@@ -1,0 +1,503 @@
+/**
+ * 采集记录页的 Excel（.xlsx）导出。
+ *
+ * 主表严格沿用导入台账时的真实表头与顺序（原版列），只导出指定分类的行：
+ *  - 已采集：有照片记录的行；
+ *  - 未采集：没有照片记录的行；
+ *  - 有改动：存在字段改动记录的行。
+ *
+ * 「有改动」额外生成一个「改动说明」工作表：
+ *  1. 说明「原版清单」里红色字体就是改动部分；
+ *  2. 逐项列出改动前 / 改动后的对照，方便核对。
+ *
+ * 手机端没有 Excel 组件，这里手写最小可用的 OOXML 包（xlsx 即 ZIP），
+ * 样式只依赖 styles.xml 中的 3 个 cellXfs：普通 / 红色字体 / 表头。
+ */
+import type { AppState } from './store.uts'
+import type { ImportedAsset } from './importer.uts'
+import { CANONICAL_COLUMNS } from './importer.uts'
+import { textOrEmpty } from './text.uts'
+import { charCode } from './chars.uts'
+import { localTimeOf } from './time.uts'
+import type { ZipEntry } from './zip-store.uts'
+import { createStoreZip, utf8Encode } from './zip-store.uts'
+
+export type ExcelExportKind = 'collected' | 'missing' | 'changed'
+
+type XlsxCell = {
+  text: string
+  /** 0 普通；1 红色字体（改动）；2 表头（加粗浅蓝底） */
+  style: number
+}
+
+type XlsxSheet = {
+  name: string
+  rows: XlsxCell[][]
+  freezeHeader: boolean
+}
+
+const STYLE_NORMAL: number = 0
+const STYLE_RED: number = 1
+const STYLE_HEADER: number = 2
+const MAX_CELL_CHARS: number = 32767
+const MAX_COL_WIDTH: number = 60
+
+export function excelKindLabel(kind: ExcelExportKind): string {
+  if (kind == 'collected') {
+    return '已采集'
+  }
+  if (kind == 'missing') {
+    return '未采集'
+  }
+  return '有改动'
+}
+
+/** 导出文件名前缀，调用方再拼时间戳与 .xlsx。 */
+export function excelFileBase(kind: ExcelExportKind): string {
+  return '资产清单_' + excelKindLabel(kind)
+}
+
+function sourceColumns(state: AppState): string[] {
+  if (state.columns != null && state.columns.length > 0) {
+    return state.columns
+  }
+  return CANONICAL_COLUMNS
+}
+
+function fieldOf(asset: ImportedAsset, name: string): string {
+  const value: string | null = asset.fields[name]
+  return textOrEmpty(value)
+}
+
+function photoCountMap(state: AppState): Map<number, number> {
+  const counts: Map<number, number> = new Map<number, number>()
+  for (let i: number = 0; i < state.records.length; i++) {
+    counts.set(state.records[i].importRow, state.records[i].photos.length)
+  }
+  return counts
+}
+
+function changeCountMap(state: AppState): Map<number, number> {
+  const counts: Map<number, number> = new Map<number, number>()
+  for (let i: number = 0; i < state.changes.length; i++) {
+    const row: number = state.changes[i].importRow
+    const prev: number = counts.has(row) ? (counts.get(row) as number) : 0
+    counts.set(row, prev + 1)
+  }
+  return counts
+}
+
+/** 某一行被改过的字段名列表（供主表把对应单元格标红）。 */
+function changedFieldsMap(state: AppState): Map<number, string[]> {
+  const map: Map<number, string[]> = new Map<number, string[]>()
+  for (let i: number = 0; i < state.changes.length; i++) {
+    const change = state.changes[i]
+    const row: number = change.importRow
+    if (!map.has(row)) {
+      map.set(row, [change.field])
+    } else {
+      const fields: string[] = map.get(row) as string[]
+      fields.push(change.field)
+    }
+  }
+  return map
+}
+
+function countOf(map: Map<number, number>, row: number): number {
+  return map.has(row) ? (map.get(row) as number) : 0
+}
+
+function matchesKind(row: number, kind: ExcelExportKind,
+                      photos: Map<number, number>, changes: Map<number, number>): boolean {
+  if (kind == 'collected') {
+    return countOf(photos, row) > 0
+  }
+  if (kind == 'missing') {
+    return countOf(photos, row) == 0
+  }
+  return countOf(changes, row) > 0
+}
+
+/** 分类下的数据行数（不含表头 / 说明），用于界面提示。 */
+export function excelRowCount(state: AppState, kind: ExcelExportKind): number {
+  const photos: Map<number, number> = photoCountMap(state)
+  const changes: Map<number, number> = changeCountMap(state)
+  let count: number = 0
+  for (let i: number = 0; i < state.assets.length; i++) {
+    if (matchesKind(state.assets[i].importRow, kind, photos, changes)) {
+      count += 1
+    }
+  }
+  return count
+}
+
+// ---------------------------------------------------------------------------
+// XML 基础工具
+// ---------------------------------------------------------------------------
+
+function xmlEscape(raw: string): string {
+  let out: string = ''
+  let text: string = raw
+  if (text.length > MAX_CELL_CHARS) {
+    text = text.substring(0, MAX_CELL_CHARS)
+  }
+  for (let i: number = 0; i < text.length; i++) {
+    const c: number = charCode(text, i)
+    if (c == 38) {
+      out += '&amp;'
+    } else if (c == 60) {
+      out += '&lt;'
+    } else if (c == 62) {
+      out += '&gt;'
+    } else if (c == 34) {
+      out += '&quot;'
+    } else if (c == 39) {
+      out += '&apos;'
+    } else if (c == 9 || c == 10 || c == 13 || c >= 32) {
+      // Excel 不接受 XML 1.0 非法控制字符，直接丢弃，避免整个文件打不开
+      out += text.charAt(i)
+    }
+  }
+  return out
+}
+
+function columnRef(index: number): string {
+  // 0 -> A, 25 -> Z, 26 -> AA
+  let n: number = index + 1
+  let ref: string = ''
+  while (n > 0) {
+    const rem: number = (n - 1) % 26
+    ref = String.fromCharCode(65 + rem) + ref
+    n = Math.floor((n - 1) / 26)
+  }
+  return ref
+}
+
+function sanitizeSheetName(name: string): string {
+  let out: string = ''
+  for (let i: number = 0; i < name.length && out.length < 31; i++) {
+    const ch: string = name.charAt(i)
+    if (ch == ':' || ch == '\\' || ch == '/' || ch == '?' || ch == '*' ||
+        ch == '[' || ch == ']') {
+      continue
+    }
+    out += ch
+  }
+  return out.length > 0 ? out : 'Sheet1'
+}
+
+function displayWidth(text: string): number {
+  let width: number = 0
+  for (let i: number = 0; i < text.length; i++) {
+    width += charCode(text, i) > 255 ? 2 : 1
+    if (width > MAX_COL_WIDTH) {
+      return MAX_COL_WIDTH
+    }
+  }
+  return width
+}
+
+function sheetWidths(rows: XlsxCell[][]): number[] {
+  let maxCols: number = 0
+  for (let r: number = 0; r < rows.length; r++) {
+    if (rows[r].length > maxCols) {
+      maxCols = rows[r].length
+    }
+  }
+  const widths: number[] = []
+  for (let c: number = 0; c < maxCols; c++) {
+    widths.push(8)
+  }
+  // 只扫描前 200 行估宽，1600 行全扫没必要；前 200 行足够覆盖典型内容长度。
+  const scanRows: number = Math.min(rows.length, 200)
+  for (let r: number = 0; r < scanRows; r++) {
+    const row: XlsxCell[] = rows[r]
+    for (let c: number = 0; c < row.length && c < maxCols; c++) {
+      // 多行文本只看最长一行，避免整段备注把列撑爆
+      let text: string = row[c].text
+      const nl: number = text.indexOf('\n')
+      if (nl >= 0) {
+        text = text.substring(0, nl)
+      }
+      const width: number = displayWidth(text) + 2
+      if (width > widths[c]) {
+        widths[c] = width
+      }
+    }
+  }
+  for (let c: number = 0; c < widths.length; c++) {
+    if (widths[c] > MAX_COL_WIDTH) {
+      widths[c] = MAX_COL_WIDTH
+    }
+  }
+  return widths
+}
+
+function sheetXml(sheet: XlsxSheet): string {
+  const rows: XlsxCell[][] = sheet.rows
+  const widths: number[] = sheetWidths(rows)
+  const parts: string[] = []
+  parts.push('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>')
+  parts.push('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">')
+  if (sheet.freezeHeader) {
+    parts.push('<sheetViews><sheetView workbookViewId="0">' +
+      '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>' +
+      '</sheetView></sheetViews>')
+  } else {
+    parts.push('<sheetViews><sheetView workbookViewId="0"/></sheetViews>')
+  }
+  parts.push('<sheetFormatPr defaultRowHeight="15"/>')
+  if (widths.length > 0) {
+    parts.push('<cols>')
+    for (let c: number = 0; c < widths.length; c++) {
+      parts.push('<col min="' + (c + 1).toString() + '" max="' + (c + 1).toString() +
+        '" width="' + widths[c].toString() + '" customWidth="1"/>')
+    }
+    parts.push('</cols>')
+  }
+  parts.push('<sheetData>')
+  for (let r: number = 0; r < rows.length; r++) {
+    const rowNumber: number = r + 1
+    const row: XlsxCell[] = rows[r]
+    parts.push('<row r="' + rowNumber.toString() + '">')
+    for (let c: number = 0; c < row.length; c++) {
+      const cell: XlsxCell = row[c]
+      const ref: string = columnRef(c) + rowNumber.toString()
+      let styleAttr: string = ''
+      if (cell.style != STYLE_NORMAL) {
+        styleAttr = ' s="' + cell.style.toString() + '"'
+      }
+      let text: string = cell.text
+      if (text.length > MAX_CELL_CHARS) {
+        text = text.substring(0, MAX_CELL_CHARS)
+      }
+      if (text.length == 0) {
+        parts.push('<c r="' + ref + '"' + styleAttr + '/>')
+      } else {
+        parts.push('<c r="' + ref + '"' + styleAttr +
+          ' t="inlineStr"><is><t xml:space="preserve">' + xmlEscape(text) + '</t></is></c>')
+      }
+    }
+    parts.push('</row>')
+  }
+  parts.push('</sheetData>')
+  parts.push('<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>')
+  parts.push('</worksheet>')
+  return parts.join('')
+}
+
+function stylesXml(): string {
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+    '<fonts count="3">' +
+    '<font><sz val="11"/><name val="Calibri"/><family val="2"/></font>' +
+    '<font><sz val="11"/><color rgb="FFFF0000"/><name val="Calibri"/><family val="2"/></font>' +
+    '<font><b/><sz val="11"/><name val="Calibri"/><family val="2"/></font>' +
+    '</fonts>' +
+    '<fills count="3">' +
+    '<fill><patternFill patternType="none"/></fill>' +
+    '<fill><patternFill patternType="gray125"/></fill>' +
+    '<fill><patternFill patternType="solid"><fgColor rgb="FFD9E1F2"/>' +
+    '<bgColor indexed="64"/></patternFill></fill>' +
+    '</fills>' +
+    '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>' +
+    '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>' +
+    '<cellXfs count="3">' +
+    '<xf xfId="0" numFmtId="0" fontId="0" fillId="0" borderId="0" applyFont="1"/>' +
+    '<xf xfId="0" numFmtId="0" fontId="1" fillId="0" borderId="0" applyFont="1"/>' +
+    '<xf xfId="0" numFmtId="0" fontId="2" fillId="2" borderId="0" applyFont="1" applyFill="1"/>' +
+    '</cellXfs>' +
+    '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>' +
+    '<dxfs count="0"/>' +
+    '</styleSheet>'
+}
+
+function contentTypesXml(sheetCount: number): string {
+  let overrides: string = ''
+  for (let i: number = 1; i <= sheetCount; i++) {
+    overrides += '<Override PartName="/xl/worksheets/sheet' + i.toString() +
+      '.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+  }
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>' +
+    overrides +
+    '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+    '</Types>'
+}
+
+function rootRelsXml(): string {
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>' +
+    '</Relationships>'
+}
+
+function workbookXml(sheets: XlsxSheet[]): string {
+  let sheetTags: string = ''
+  for (let i: number = 0; i < sheets.length; i++) {
+    const name: string = xmlEscape(sanitizeSheetName(sheets[i].name))
+    sheetTags += '<sheet name="' + name + '" sheetId="' + (i + 1).toString() +
+      '" r:id="rId' + (i + 1).toString() + '"/>'
+  }
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" ' +
+    'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
+    '<sheets>' + sheetTags + '</sheets>' +
+    '</workbook>'
+}
+
+function workbookRelsXml(sheetCount: number): string {
+  let rels: string = ''
+  for (let i: number = 1; i <= sheetCount; i++) {
+    rels += '<Relationship Id="rId' + i.toString() +
+      '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" ' +
+      'Target="worksheets/sheet' + i.toString() + '.xml"/>'
+  }
+  rels += '<Relationship Id="rId' + (sheetCount + 1).toString() +
+    '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" ' +
+    'Target="styles.xml"/>'
+  return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
+    rels + '</Relationships>'
+}
+
+function buildWorkbook(sheets: XlsxSheet[]): Uint8Array {
+  const entries: ZipEntry[] = []
+  entries.push({ name: '[Content_Types].xml', data: utf8Encode(contentTypesXml(sheets.length)) } as ZipEntry)
+  entries.push({ name: '_rels/.rels', data: utf8Encode(rootRelsXml()) } as ZipEntry)
+  entries.push({ name: 'xl/workbook.xml', data: utf8Encode(workbookXml(sheets)) } as ZipEntry)
+  entries.push({ name: 'xl/_rels/workbook.xml.rels', data: utf8Encode(workbookRelsXml(sheets.length)) } as ZipEntry)
+  entries.push({ name: 'xl/styles.xml', data: utf8Encode(stylesXml()) } as ZipEntry)
+  for (let i: number = 0; i < sheets.length; i++) {
+    entries.push({
+      name: 'xl/worksheets/sheet' + (i + 1).toString() + '.xml',
+      data: utf8Encode(sheetXml(sheets[i]))
+    } as ZipEntry)
+  }
+  return createStoreZip(entries)
+}
+
+// ---------------------------------------------------------------------------
+// 业务表构建
+// ---------------------------------------------------------------------------
+
+function headerRow(columns: string[]): XlsxCell[] {
+  const row: XlsxCell[] = []
+  for (let i: number = 0; i < columns.length; i++) {
+    row.push({ text: columns[i], style: STYLE_HEADER } as XlsxCell)
+  }
+  return row
+}
+
+function buildMainRows(state: AppState, kind: ExcelExportKind): XlsxCell[][] {
+  const columns: string[] = sourceColumns(state)
+  const photos: Map<number, number> = photoCountMap(state)
+  const changes: Map<number, number> = changeCountMap(state)
+  const changedFields: Map<number, string[]> = kind == 'changed'
+    ? changedFieldsMap(state)
+    : new Map<number, string[]>()
+
+  const rows: XlsxCell[][] = []
+  rows.push(headerRow(columns))
+  for (let a: number = 0; a < state.assets.length; a++) {
+    const asset: ImportedAsset = state.assets[a]
+    const rowNumber: number = asset.importRow
+    if (!matchesKind(rowNumber, kind, photos, changes)) {
+      continue
+    }
+    const fields: string[] = changedFields.has(rowNumber)
+      ? (changedFields.get(rowNumber) as string[])
+      : []
+    const cells: XlsxCell[] = []
+    for (let c: number = 0; c < columns.length; c++) {
+      const name: string = columns[c]
+      const text: string = fieldOf(asset, name)
+      const isChanged: boolean = kind == 'changed' && fields.indexOf(name) >= 0
+      cells.push({
+        text,
+        style: isChanged ? STYLE_RED : STYLE_NORMAL
+      } as XlsxCell)
+    }
+    rows.push(cells)
+  }
+  return rows
+}
+
+function buildCompareRows(state: AppState): XlsxCell[][] {
+  const rows: XlsxCell[][] = []
+  const title: XlsxCell[] = [{ text: '改动说明', style: STYLE_HEADER } as XlsxCell]
+  rows.push(title)
+  rows.push([{
+    text: '1. 「原版清单」工作表中，红色字体的单元格就是有改动的部分，黑色字体为未改动内容。',
+    style: STYLE_NORMAL
+  } as XlsxCell])
+  rows.push([{
+    text: '2. 下表逐项列出每次改动的「改动前」与「改动后」，可按导入行号或财政编号对照原表。',
+    style: STYLE_NORMAL
+  } as XlsxCell])
+  rows.push([{ text: '', style: STYLE_NORMAL } as XlsxCell])
+
+  const headers: string[] = [
+    '序号', '导入行号', '财政编号', '资产编号', '改动字段', '改动前', '改动后', '改动时间', '人员代号'
+  ]
+  rows.push(headerRow(headers))
+
+  const assetByRow: Map<number, ImportedAsset> = new Map<number, ImportedAsset>()
+  for (let i: number = 0; i < state.assets.length; i++) {
+    assetByRow.set(state.assets[i].importRow, state.assets[i])
+  }
+
+  let seq: number = 0
+  for (let i: number = 0; i < state.changes.length; i++) {
+    const change = state.changes[i]
+    if (!assetByRow.has(change.importRow)) {
+      continue
+    }
+    const asset: ImportedAsset = assetByRow.get(change.importRow) as ImportedAsset
+    seq += 1
+    rows.push([
+      { text: seq.toString(), style: STYLE_NORMAL } as XlsxCell,
+      { text: change.importRow.toString(), style: STYLE_NORMAL } as XlsxCell,
+      { text: fieldOf(asset, '财政编号'), style: STYLE_NORMAL } as XlsxCell,
+      { text: fieldOf(asset, '资产编号'), style: STYLE_NORMAL } as XlsxCell,
+      { text: change.field, style: STYLE_NORMAL } as XlsxCell,
+      { text: change.before, style: STYLE_NORMAL } as XlsxCell,
+      { text: change.after, style: STYLE_NORMAL } as XlsxCell,
+      { text: localTimeOf(change.changedAt), style: STYLE_NORMAL } as XlsxCell,
+      { text: change.collectorId, style: STYLE_NORMAL } as XlsxCell
+    ])
+  }
+  return rows
+}
+
+/**
+ * 生成对应分类的 .xlsx 字节。
+ *  - collected / missing：单个工作表（表头 + 原版列数据）
+ *  - changed：工作表 1「改动说明」（说明 + 前后对照），工作表 2「原版清单」（改动单元格红字）
+ */
+export function buildRecordsXlsx(state: AppState, kind: ExcelExportKind): Uint8Array {
+  const label: string = excelKindLabel(kind)
+  const sheets: XlsxSheet[] = []
+  if (kind == 'changed') {
+    sheets.push({
+      name: '改动说明',
+      rows: buildCompareRows(state),
+      freezeHeader: false
+    } as XlsxSheet)
+    sheets.push({
+      name: '原版清单',
+      rows: buildMainRows(state, kind),
+      freezeHeader: true
+    } as XlsxSheet)
+  } else {
+    sheets.push({
+      name: label,
+      rows: buildMainRows(state, kind),
+      freezeHeader: true
+    } as XlsxSheet)
+  }
+  return buildWorkbook(sheets)
+}

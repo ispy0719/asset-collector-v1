@@ -1,0 +1,190 @@
+import type { AppState } from '../core/store.uts'
+import { deserializeState, getState, serializeState, setState } from '../core/session.uts'
+import { ensureDir } from '../core/platform.uts'
+import { utf8Decode, utf8Encode } from '../core/zip-store.uts'
+import { createFileGateway, sandboxRoot } from './uni-adapters.uts'
+import { dlog } from './dlog.uts'
+
+const STATE_FILE: string = '/state.json'
+const ARCHIVE_DIR: string = '/archive'
+
+function statePath(): string {
+  return sandboxRoot() + STATE_FILE
+}
+
+/** 把当前会话状态写回沙箱，App 被杀掉后还能恢复。 */
+export async function saveState(state: AppState): Promise<void> {
+  const files = createFileGateway()
+  const path: string = statePath()
+  try {
+    const bytes: Uint8Array = utf8Encode(serializeState(state))
+    await files.write(path, bytes)
+    dlog('[persist] 写入 ' + path + ' ' + bytes.length.toString() + 'B')
+  } catch (error) {
+    // 写失败必须留痕：之前它被上层 catch 吞掉，表现成「导入成功、重启后空白」
+    dlog('[persist] 写失败 ' + path + '：' + error.toString())
+    throw error
+  }
+}
+
+export async function loadState(): Promise<boolean> {
+  const files = createFileGateway()
+  const path: string = statePath()
+  if (!(await files.exists(path))) {
+    dlog('[persist] 无状态文件 ' + path)
+    return false
+  }
+  try {
+    const bytes: Uint8Array = await files.read(path)
+    setState(deserializeState(utf8Decode(bytes)))
+    dlog('[persist] 读取 ' + path + ' ' + bytes.length.toString() + 'B')
+    return true
+  } catch (error) {
+    dlog('[persist] 读失败 ' + path + '：' + error.toString())
+    return false
+  }
+}
+
+/** 再次导入前把旧清单与采集数据留档，避免直接覆盖。 */
+export async function archiveState(state: AppState, stamp: string): Promise<void> {
+  const files = createFileGateway()
+  const root: string = sandboxRoot()
+  const dir: string = root + ARCHIVE_DIR
+  // 同样不能用「写占位文件」建目录：writeFile 不建父目录，归档会直接失败
+  await ensureDir(files, dir)
+  await files.write(dir + '/state_' + stamp + '.json', utf8Encode(serializeState(state)))
+}
+
+/** 归档列表里的一项：文件名 + 采集条数 + 清单条数，供用户挑选要恢复哪一份。 */
+export type ArchiveItem = {
+  name: string
+  stamp: string
+  records: number
+  assets: number
+}
+
+/**
+ * 列出沙箱里的历史归档。只认 state_*.json，其他文件（占位、临时）忽略。
+ * 每份归档读出来反序列化一次，取出「采集条数 / 清单条数」展示——用户靠这个
+ * 判断哪份是昨天扫的那批，光看时间戳分不清。读坏的归档标 0 条但仍列出，
+ * 不整个失败。
+ */
+export async function listArchives(): Promise<ArchiveItem[]> {
+  const files = createFileGateway()
+  const dir: string = sandboxRoot() + ARCHIVE_DIR
+  if (!(await files.exists(dir))) {
+    return []
+  }
+  const names: string[] = await files.list(dir)
+  const items: ArchiveItem[] = []
+  for (let i: number = 0; i < names.length; i++) {
+    const name: string = names[i]
+    if (!name.startsWith('state_') || !name.endsWith('.json')) {
+      continue
+    }
+    let records: number = 0
+    let assets: number = 0
+    try {
+      const bytes: Uint8Array = await files.read(dir + '/' + name)
+      const archived = deserializeState(utf8Decode(bytes))
+      records = archived.records.length
+      assets = archived.assets.length
+    } catch (error) {
+      dlog('[persist] 归档读取失败 ' + name + '：' + error.toString())
+    }
+    items.push({
+      name,
+      stamp: name.substring(6, name.length - 5),
+      records,
+      assets
+    } as ArchiveItem)
+  }
+  // 时间戳形如 20261215_1521，字典序即时间序；倒序让最新的排在最前。
+  items.sort((a: ArchiveItem, b: ArchiveItem): number => (a.stamp < b.stamp ? 1 : -1))
+  return items
+}
+
+/**
+ * 把某份归档恢复到当前会话。恢复前先把当前状态另存一份归档，
+ * 防止「恢复错了还想退回现在这份」时无处可退。恢复只回填内存和 state.json，
+ * 照片本身在所有归档间共用 photos/ 目录，不需要搬运。
+ */
+export async function restoreArchive(name: string): Promise<void> {
+  const files = createFileGateway()
+  const dir: string = sandboxRoot() + ARCHIVE_DIR
+  const path: string = dir + '/' + name
+  if (!(await files.exists(path))) {
+    throw new Error('找不到这份归档：' + name)
+  }
+  const bytes: Uint8Array = await files.read(path)
+  const restored = deserializeState(utf8Decode(bytes))
+  // 先给当前状态留后路，时间戳后加 _restore 后缀：既区别于导入归档，
+  // 又保证字典序仍按时间排（后缀的 ASCII 大于结尾，恢复留底排在原时刻之后）。
+  await archiveState(getState(), nowStamp() + '_restore')
+  setState(restored)
+  await saveState(restored)
+  dlog('[persist] 已从归档恢复 ' + name + '：' + restored.records.length.toString() + ' 条采集')
+}
+
+export function nowStamp(): string {
+  const d: Date = new Date()
+  const pad = (value: number): string => (value < 10 ? '0' + value.toString() : value.toString())
+  return (
+    d.getFullYear().toString() +
+    pad(d.getMonth() + 1) +
+    pad(d.getDate()) +
+    '_' +
+    pad(d.getHours()) +
+    pad(d.getMinutes())
+  )
+}
+
+export function todayText(): string {
+  const d: Date = new Date()
+  const pad = (value: number): string => (value < 10 ? '0' + value.toString() : value.toString())
+  return d.getFullYear().toString() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
+}
+
+// ---------------------------------------------------------------------------
+// 未导出标记：退出前提醒用。只记「上次成功导出时的采集条数」，不碰 AppState，
+// 避免为一个提醒去改 schema / 序列化格式。当前条数 > 标记条数即视为有未导出数据。
+// ---------------------------------------------------------------------------
+const EXPORT_MARK_FILE: string = '/export_mark.txt'
+
+/** 读取上次导出时的采集条数；没有标记文件返回 0（=从未导出）。 */
+export async function readExportMark(): Promise<number> {
+  const files = createFileGateway()
+  const path: string = sandboxRoot() + EXPORT_MARK_FILE
+  if (!(await files.exists(path))) {
+    return 0
+  }
+  try {
+    const bytes: Uint8Array = await files.read(path)
+    const text: string = utf8Decode(bytes).trim()
+    const value: number = parseInt(text)
+    // NaN / 负数都按 0 处理，避免损坏文件让提醒逻辑失效
+    return value > 0 ? value : 0
+  } catch (error) {
+    dlog('[persist] 导出标记读取失败：' + error.toString())
+    return 0
+  }
+}
+
+/** 导出成功后写入当前采集条数，作为「已导出到这一步」的水位线。 */
+export async function writeExportMark(count: number): Promise<void> {
+  const files = createFileGateway()
+  const path: string = sandboxRoot() + EXPORT_MARK_FILE
+  await files.write(path, utf8Encode(count.toString()))
+}
+
+/** 当前状态里已采集的条数（有照片或状态为已采集的记录都算）。 */
+export function collectedCount(state: AppState): number {
+  let n: number = 0
+  for (let i: number = 0; i < state.records.length; i++) {
+    const rec = state.records[i]
+    if (rec.status == '已采集' || rec.photos.length > 0) {
+      n += 1
+    }
+  }
+  return n
+}

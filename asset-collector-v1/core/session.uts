@@ -1,0 +1,258 @@
+import type { AppState, CollectionRecord, FieldChange, PhotoQuality, PhotoRef, Settings } from './store.uts'
+import { createEmptyState } from './store.uts'
+import type { PhotoFile } from './export-package.uts'
+import type { ImportedAsset } from './importer.uts'
+import { KNOWN_COLUMNS } from './importer.uts'
+import { dlog } from '../platform/dlog.uts'
+
+/**
+ * 进程内会话：所有页面共享同一份 AppState。
+ * 页面只通过 setState 替换整个对象，避免就地修改导致 Vue 不刷新。
+ */
+let currentState: AppState = createEmptyState()
+let outsidePhotos: PhotoFile[] = []
+
+export function getState(): AppState {
+  return currentState
+}
+
+export function setState(next: AppState): void {
+  currentState = next
+}
+
+export function resetSession(): void {
+  currentState = createEmptyState()
+  outsidePhotos = []
+}
+
+/** 清单外资产的照片：importRow 使用负数占位，导出时按“不在清单内”处理。 */
+export function getOutsidePhotos(): PhotoFile[] {
+  return outsidePhotos
+}
+
+export function addOutsidePhoto(photo: PhotoFile): void {
+  const next: PhotoFile[] = []
+  for (let i: number = 0; i < outsidePhotos.length; i++) {
+    next.push(outsidePhotos[i])
+  }
+  next.push(photo)
+  outsidePhotos = next
+}
+
+export function clearOutsidePhotos(): void {
+  outsidePhotos = []
+}
+
+/**
+ * 落盘格式（v2）。刻意不用 `JSON.stringify(state)` 直接存结构体：
+ * Kotlin 侧 `JSON.parse(text) as AppState` 会抛
+ * `ClassCastException: io.dcloud.uts.UTSJSONObject cannot be cast to uni.XXX.AppState`
+ * ——真机上表现成「导入成功、重启后清单空白」。所以自己拼一份扁平 JSON，
+ * 读的时候逐字段取值，不依赖任何跨类型强转。
+ *
+ * 字段名取短名：1616 行台账的 state.json 因此能小不少。
+ */
+const STATE_FORMAT_VERSION: number = 2
+
+export function serializeState(state: AppState): string {
+  const assets: UTSJSONObject[] = []
+  // fields 是 Record<string,string>，Kotlin 侧没有 Object.keys，
+  // 只能按「本次导入的真实表头 + 已知列」的并集逐列取值。
+  const names: string[] = []
+  for (let i: number = 0; i < state.columns.length; i++) {
+    names.push(state.columns[i])
+  }
+  for (let i: number = 0; i < KNOWN_COLUMNS.length; i++) {
+    const name: string = KNOWN_COLUMNS[i]
+    if (names.indexOf(name) < 0) {
+      names.push(name)
+    }
+  }
+  for (let i: number = 0; i < state.assets.length; i++) {
+    const asset = state.assets[i]
+    const pairs: UTSJSONObject[] = []
+    for (let c: number = 0; c < names.length; c++) {
+      const name: string = names[c]
+      const value: string | null = asset.fields[name]
+      if (value != null) {
+        pairs.push({ k: name, v: value })
+      }
+    }
+    assets.push({ r: asset.importRow, c: asset.code, f: pairs })
+  }
+
+  const records: UTSJSONObject[] = []
+  for (let i: number = 0; i < state.records.length; i++) {
+    const record = state.records[i]
+    const photos: UTSJSONObject[] = []
+    for (let p: number = 0; p < record.photos.length; p++) {
+      photos.push({ n: record.photos[p].fileName, t: record.photos[p].takenAt })
+    }
+    records.push({
+      r: record.importRow,
+      s: record.status,
+      p: photos,
+      at: record.collectedAt,
+      rm: record.remark
+    })
+  }
+
+  const changes: UTSJSONObject[] = []
+  for (let i: number = 0; i < state.changes.length; i++) {
+    const change = state.changes[i]
+    changes.push({
+      r: change.importRow,
+      f: change.field,
+      b: change.before,
+      a: change.after,
+      at: change.changedAt,
+      by: change.collectorId
+    })
+  }
+
+  const root: UTSJSONObject = {
+    v: STATE_FORMAT_VERSION,
+    schemaVersion: state.schemaVersion,
+    archivedAt: state.archivedAt,
+    columns: state.columns,
+    settings: state.settings,
+    assets: assets,
+    records: records,
+    changes: changes
+  }
+  return JSON.stringify(root)
+}
+
+function textOf(source: UTSJSONObject, key: string): string {
+  const value: string | null = source.getString(key)
+  return value == null ? '' : value
+}
+
+function numberOr(source: UTSJSONObject, key: string, fallback: number): number {
+  const value: number | null = source.getNumber(key)
+  return value == null ? fallback : value
+}
+
+export function deserializeState(text: string): AppState {
+  if (text.trim().length == 0) {
+    return createEmptyState()
+  }
+  try {
+    return parseState(text)
+  } catch (error) {
+    // 文件被写坏（断电、存储满、手工改过）时不能让解析异常冒到页面。
+    // 连 JSON.parse 的语法错和 Kotlin 侧的 cast 异常都在这一层兜住。
+    dlog('[persist] 状态文件读不成，按空状态处理：' + error.toString())
+    return createEmptyState()
+  }
+}
+
+function parseState(text: string): AppState {
+  const base: AppState = createEmptyState()
+  const parsed = JSON.parse(text)
+  if (parsed == null) {
+    return base
+  }
+  const root = parsed as UTSJSONObject
+
+  const version: number | null = root.getNumber("v")
+  if (version == null || version < 2) {
+    // v1 是 `JSON.stringify(state)` 直存格式，Kotlin 侧本来就转不回来。
+    // 当作「没有可读状态」，让用户重新导入一次，比抛异常白屏好。
+    return base
+  }
+
+  const schemaVersion: number | null = root.getNumber("schemaVersion")
+  if (schemaVersion != null) {
+    base.schemaVersion = schemaVersion
+  }
+  base.archivedAt = root.getString("archivedAt")
+
+  const columns: string[] | null = root.getArray<string>("columns")
+  if (columns != null && columns.length > 0) {
+    base.columns = columns
+  }
+
+  const settings = root.getJSON("settings")
+  if (settings != null) {
+    const quality: string | null = settings.getString("photoQuality")
+    const continuous: boolean | null = settings.getBoolean("continuousScan")
+    base.settings = {
+      collectorId: textOf(settings, "collectorId"),
+      photoQuality: (quality == 'high' ? 'high' : 'normal') as PhotoQuality,
+      continuousScan: continuous == null ? false : continuous
+    } as Settings
+  }
+
+  const rawAssets = root.getArray<UTSJSONObject>("assets")
+  if (rawAssets != null) {
+    const assets: ImportedAsset[] = []
+    for (let i: number = 0; i < rawAssets.length; i++) {
+      const item = rawAssets[i]
+      const pairs = item.getArray<UTSJSONObject>("f")
+      const fields: Record<string, string> = {} as Record<string, string>
+      if (pairs != null) {
+        for (let p: number = 0; p < pairs.length; p++) {
+          const key: string = textOf(pairs[p], "k")
+          if (key.length > 0) {
+            fields[key] = textOf(pairs[p], "v")
+          }
+        }
+      }
+      assets.push({
+        importRow: numberOr(item, "r", 0),
+        code: textOf(item, "c"),
+        fields: fields
+      } as ImportedAsset)
+    }
+    base.assets = assets
+  }
+
+  const rawRecords = root.getArray<UTSJSONObject>("records")
+  if (rawRecords != null) {
+    const records: CollectionRecord[] = []
+    for (let i: number = 0; i < rawRecords.length; i++) {
+      const item = rawRecords[i]
+      const rowNumber: number = numberOr(item, "r", 0)
+      const rawPhotos = item.getArray<UTSJSONObject>("p")
+      const photos: PhotoRef[] = []
+      if (rawPhotos != null) {
+        for (let p: number = 0; p < rawPhotos.length; p++) {
+          photos.push({
+            importRow: rowNumber,
+            fileName: textOf(rawPhotos[p], "n"),
+            takenAt: textOf(rawPhotos[p], "t")
+          } as PhotoRef)
+        }
+      }
+      const status: string = textOf(item, "s")
+      records.push({
+        importRow: rowNumber,
+        status: (status == '已采集' ? '已采集' : '未采集') as '未采集' | '已采集',
+        photos: photos,
+        collectedAt: item.getString("at"),
+        remark: textOf(item, "rm")
+      } as CollectionRecord)
+    }
+    base.records = records
+  }
+
+  const rawChanges = root.getArray<UTSJSONObject>("changes")
+  if (rawChanges != null) {
+    const changes: FieldChange[] = []
+    for (let i: number = 0; i < rawChanges.length; i++) {
+      const item = rawChanges[i]
+      changes.push({
+        importRow: numberOr(item, "r", 0),
+        field: textOf(item, "f"),
+        before: textOf(item, "b"),
+        after: textOf(item, "a"),
+        changedAt: textOf(item, "at"),
+        collectorId: textOf(item, "by")
+      } as FieldChange)
+    }
+    base.changes = changes
+  }
+
+  return base
+}
