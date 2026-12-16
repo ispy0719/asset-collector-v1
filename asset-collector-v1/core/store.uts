@@ -35,6 +35,8 @@ export type Settings = {
   collectorId: string
   photoQuality: PhotoQuality
   continuousScan: boolean
+  /** 安卓端是否优先使用微信离线扫码引擎；关闭或初始化失败时回退原扫码。 */
+  wechatScan: boolean
 }
 
 export type AppState = {
@@ -81,7 +83,8 @@ export function createEmptyState(): AppState {
   const settings: Settings = {
     collectorId: '',
     photoQuality: 'normal',
-    continuousScan: false
+    continuousScan: false,
+    wechatScan: true
   }
   const state: AppState = {
     schemaVersion: SCHEMA_VERSION,
@@ -117,7 +120,8 @@ export function setCollectorId(state: AppState, value: string): AppState {
   next.settings = {
     collectorId: value,
     photoQuality: state.settings.photoQuality,
-    continuousScan: state.settings.continuousScan
+    continuousScan: state.settings.continuousScan,
+    wechatScan: state.settings.wechatScan
   }
   return next
 }

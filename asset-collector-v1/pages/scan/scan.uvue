@@ -73,6 +73,7 @@ import { isPickCancelled } from '../../core/platform.uts'
 import { loadState } from '../../platform/persist.uts'
 import type { ScanResult, UniFail } from '../../platform/uni-callbacks.uts'
 import { captureAndSave } from '../../platform/photo-store.uts'
+import { startWechatScan } from '../../platform/wechat-scan.uts'
 import { dlog } from '../../platform/dlog.uts'
 import CandidateCard from '../../components/CandidateCard.uvue'
 
@@ -174,6 +175,28 @@ async function startScan() {
   // #ifdef APP-HARMONY
   startHarmonyScan()
   return
+  // #endif
+  // #ifdef APP-ANDROID
+  // 新版优先走离线微信扫码引擎（相机、权限、识别都在原生 WeChatScanActivity 里）。
+  // 引擎初始化失败或类加载不了时回调 onError，这里自动回退到原 camera 扫码。
+  if (state.settings.wechatScan) {
+    const launched: boolean = startWechatScan(
+      (raw: string) => {
+        handleCode(raw)
+      },
+      (reason: string) => {
+        dlog('[wechat-scan] 增强扫码不可用，回退原扫码：' + reason)
+        uni.showToast({ title: '增强扫码不可用，已切换原扫码', icon: 'none' })
+        scanning.value = true
+      },
+      () => {
+        dlog('[wechat-scan] 用户取消')
+      }
+    )
+    if (launched) {
+      return
+    }
+  }
   // #endif
   // 不用 uni.scanCode：在 uni-app x 安卓离线包里它静默无响应（不拉相机、也不回调 fail）。
   // 官方推荐的是 camera 组件 mode="scanCode" + @scancode 事件，见

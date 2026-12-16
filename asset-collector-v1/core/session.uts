@@ -177,10 +177,13 @@ function parseState(text: string): AppState {
   if (settings != null) {
     const quality: string | null = settings.getString("photoQuality")
     const continuous: boolean | null = settings.getBoolean("continuousScan")
+    const wechat: boolean | null = settings.getBoolean("wechatScan")
     base.settings = {
       collectorId: textOf(settings, "collectorId"),
       photoQuality: (quality == 'high' ? 'high' : 'normal') as PhotoQuality,
-      continuousScan: continuous == null ? false : continuous
+      continuousScan: continuous == null ? false : continuous,
+      // 老状态没有这个键：默认开启增强扫码（失败会自动回退原扫码）。
+      wechatScan: wechat == null ? true : wechat
     } as Settings
   }
 

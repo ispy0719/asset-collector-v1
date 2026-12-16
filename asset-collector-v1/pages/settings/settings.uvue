@@ -32,6 +32,14 @@
     </view>
 
     <view class="card">
+      <text class="section">增强扫码（安卓）</text>
+      <view class="row between">
+        <text class="hint">安卓端优先用微信离线二维码引擎，模糊或偏小的标签更容易扫出；关闭或引擎不可用时自动改用原扫码。</text>
+        <switch :checked="wechatScan" @change="onToggleWechatScan" />
+      </view>
+    </view>
+
+    <view class="card">
       <text class="section">自动备份到公共目录</text>
       <text class="hint">设置一次后，每次「导出并发送」都会自动把 ZIP 另存一份到该目录，文件管理器里能直接看到。清除 App 数据也不会丢这份。目录授权有时效，失效后重新设置即可。</text>
       <text class="meta">当前目录：{{ dirStatusText }}</text>
@@ -64,6 +72,7 @@ export default {
       collectorId: '',
       quality: 'normal' as PhotoQuality,
       continuousScan: false,
+      wechatScan: true,
       errorText: '',
       version: APP_VERSION,
       dirUri: '',
@@ -152,6 +161,7 @@ export default {
       this.collectorId = state.settings.collectorId
       this.quality = state.settings.photoQuality
       this.continuousScan = state.settings.continuousScan
+      this.wechatScan = state.settings.wechatScan
     },
     async saveCollectorId() {
       const error: string | null = collectorIdError(this.collectorId)
@@ -182,7 +192,8 @@ export default {
         settings: {
           collectorId: state.settings.collectorId,
           photoQuality: value,
-          continuousScan: state.settings.continuousScan
+          continuousScan: state.settings.continuousScan,
+          wechatScan: state.settings.wechatScan
         },
         archivedAt: state.archivedAt,
         columns: state.columns
@@ -202,12 +213,34 @@ export default {
         settings: {
           collectorId: state.settings.collectorId,
           photoQuality: state.settings.photoQuality,
-          continuousScan: value
+          continuousScan: value,
+          wechatScan: state.settings.wechatScan
         },
         archivedAt: state.archivedAt,
         columns: state.columns
       }
       this.continuousScan = value
+      setState(next)
+      await saveState(next)
+    },
+    async onToggleWechatScan(event: UniSwitchChangeEvent) {
+      const value: boolean = event.detail.value
+      const state: AppState = getState()
+      const next: AppState = {
+        schemaVersion: state.schemaVersion,
+        assets: state.assets,
+        records: state.records,
+        changes: state.changes,
+        settings: {
+          collectorId: state.settings.collectorId,
+          photoQuality: state.settings.photoQuality,
+          continuousScan: state.settings.continuousScan,
+          wechatScan: value
+        },
+        archivedAt: state.archivedAt,
+        columns: state.columns
+      }
+      this.wechatScan = value
       setState(next)
       await saveState(next)
     }

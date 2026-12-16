@@ -2,8 +2,8 @@
   "name": "资产盘点扫码",
   "appid": "__UNI__AEF491B",
   "description": "离线扫码、拍照、编辑资产字段，导出 ZIP 到微信",
-  "versionName": "0.3.6",
-  "versionCode": "206",
+  "versionName": "0.3.7",
+  "versionCode": "207",
   "transformPx": false,
   "app": {
     "distribute": {

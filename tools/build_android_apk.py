@@ -63,7 +63,7 @@ APPID = "__UNI__AEF491B"
 # 注意：VERSION_NAME 不能这样改——脚本会校验它和 core/version.uts、manifest.json 三处一致。
 APPLICATION_ID = os.environ.get("ASSET_APPLICATION_ID", "cn.shanghai.xiangshan.assetcollect")
 APP_NAME = os.environ.get("ASSET_APP_NAME", "资产盘点扫码")
-VERSION_NAME = "0.3.6"
+VERSION_NAME = "0.3.7"
 VERSION_CODE = os.environ.get("ASSET_VERSION_CODE", "125")
 # 默认只打真机需要的两个 ABI；环境变量 ANDROID_ABIS 可覆盖（逗号分隔），
 # 排查问题时用 ANDROID_ABIS=x86_64 打模拟器包。
@@ -441,6 +441,9 @@ def prepare(env: BuildEnv, reuse: bool = False) -> Path:
         "sdk.dir=" + str(env.android_sdk).replace("\\", "/") + "\n", encoding="utf-8"
     )
 
+    print("[4.5/6] 集成离线微信扫码引擎（WeChatQRCode）")
+    install_wechat_scan(tpl, gradle, app_manifest)
+
     print("[5.5/6] 精简依赖 + 替换启动图标")
     trim_dependencies(gradle)
     trim_dependencies(tpl / "uniappx" / "build.gradle")
@@ -448,6 +451,48 @@ def prepare(env: BuildEnv, reuse: bool = False) -> Path:
 
     return tpl
 
+
+
+WECHAT_QRCODE_VERSION = "2.6.0"
+
+
+def install_wechat_scan(tpl: Path, gradle: Path, manifest: Path) -> None:
+    """集成离线微信扫码引擎（jenly1314/WeChatQRCode 2.6.0，Apache-2.0）。
+
+    原生 Activity 写到 app 模块（与 applicationId 同包），UTS 侧只按类名字符串拉起，
+    不把第三方类暴露给 uniappx 模块；依赖只加在 app 模块（compileSdk 36 满足其 ≥35 要求）。
+    扫不了或 OpenCV so 加载失败时 Activity 回传 scan_error，UTS 自动回退原 camera 扫码。
+    """
+    template = Path(__file__).resolve().parent / "assets" / "WeChatScanActivity.kt"
+    if not template.exists():
+        raise SystemExit(f"缺少微信扫码 Activity 源文件: {template}")
+    code = template.read_text(encoding="utf-8").replace("__PACKAGE__", APPLICATION_ID)
+    target_dir = tpl / "app" / "src" / "main" / "java" / Path(*APPLICATION_ID.split("."))
+    target_dir.mkdir(parents=True, exist_ok=True)
+    (target_dir / "WeChatScanActivity.kt").write_text(code, encoding="utf-8", newline="\n")
+
+    deps = (
+        "    // 离线微信二维码引擎（WeChatQRCode）+ Android OpenCV；两个 ABI 与 abiFilters 对应\n"
+        f"    implementation 'com.github.jenly1314.WeChatQRCode:opencv:{WECHAT_QRCODE_VERSION}'\n"
+        f"    implementation 'com.github.jenly1314.WeChatQRCode:opencv-armv64:{WECHAT_QRCODE_VERSION}'\n"
+        f"    implementation 'com.github.jenly1314.WeChatQRCode:opencv-armv7a:{WECHAT_QRCODE_VERSION}'\n"
+        f"    implementation 'com.github.jenly1314.WeChatQRCode:wechat-qrcode:{WECHAT_QRCODE_VERSION}'\n"
+        f"    implementation 'com.github.jenly1314.WeChatQRCode:wechat-qrcode-scanning:{WECHAT_QRCODE_VERSION}'\n"
+    )
+    replace(
+        gradle,
+        "dependencies {\n\n    implementation project(':uts-worker-plugin')",
+        "dependencies {\n\n" + deps + "    implementation project(':uts-worker-plugin')",
+    )
+    replace(
+        manifest,
+        "    </application>",
+        "        <activity\n"
+        f'            android:name="{APPLICATION_ID}.WeChatScanActivity"\n'
+        '            android:exported="false"\n'
+        '            android:theme="@style/CameraScanTheme" />\n'
+        "    </application>",
+    )
 
 def ensure_gradle(env: BuildEnv) -> Path:
     """

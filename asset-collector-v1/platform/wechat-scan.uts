@@ -1,0 +1,108 @@
+/**
+ * 安卓端「微信增强扫码」入口（离线 WeChatQRCode 引擎）。
+ *
+ * 由原生 WeChatScanActivity（继承 WeChatCameraScanActivity）负责相机预览、
+ * 权限申请与微信 CNN 二维码识别；这里只做 startActivityForResult 与结果回传。
+ * 与系统文件选择器（android-saf.uts）一样，onAppActivityResult 只注册一次，
+ * 用 requestCode 区分来源。
+ *
+ * 返回值约定：
+ *   RESULT_OK + "scan_result"       识别到的文本
+ *   RESULT_CANCELED + "scan_error"  引擎初始化失败，调用方回退原扫码
+ *   其它 RESULT_CANCELED            用户返回取消
+ */
+// #ifdef APP-ANDROID
+import Intent from 'android.content.Intent'
+// #endif
+
+const WECHAT_SCAN_REQUEST_CODE = 10021
+
+let pendingResult: ((raw: string) => void) | null = null
+let pendingError: ((message: string) => void) | null = null
+let pendingCancel: (() => void) | null = null
+let handlerRegistered = false
+
+/**
+ * 拉起微信增强扫码页。返回 true 表示已成功发出启动请求（结果走回调）；
+ * 返回 false 表示当前环境不可用（回调已同步触发 onError）。
+ */
+export function startWechatScan(
+  onResult: (raw: string) => void,
+  onError: (message: string) => void,
+  onCancel: () => void
+): boolean {
+  // #ifdef APP-ANDROID
+  const activity = UTSAndroid.getUniActivity()
+  if (activity == null) {
+    onError('拿不到安卓界面上下文')
+    return false
+  }
+  pendingResult = onResult
+  pendingError = onError
+  pendingCancel = onCancel
+  if (!handlerRegistered) {
+    handlerRegistered = true
+    UTSAndroid.onAppActivityResult((requestCode: Int, resultCode: Int, data: Intent | null) => {
+      // 和 android-saf.uts 同一坑：Kotlin Int 与 UTS number 显式转 Int 再比。
+      if (requestCode.toInt() != WECHAT_SCAN_REQUEST_CODE.toInt()) {
+        return
+      }
+      const cbResult = pendingResult
+      const cbError = pendingError
+      const cbCancel = pendingCancel
+      pendingResult = null
+      pendingError = null
+      pendingCancel = null
+
+      let text: string = ''
+      let err: string = ''
+      if (data != null) {
+        const rawText: string | null = data.getStringExtra('scan_result')
+        if (rawText != null) {
+          text = rawText
+        }
+        const rawError: string | null = data.getStringExtra('scan_error')
+        if (rawError != null) {
+          err = rawError
+        }
+      }
+      if (resultCode == -1) {
+        if (text.length > 0) {
+          if (cbResult != null) {
+            cbResult(text)
+          }
+        } else if (cbError != null) {
+          cbError('扫码页没有返回内容')
+        }
+        return
+      }
+      if (err.length > 0) {
+        if (cbError != null) {
+          cbError(err)
+        }
+        return
+      }
+      if (cbCancel != null) {
+        cbCancel()
+      }
+    })
+  }
+  try {
+    const intent = new Intent()
+    // 原生 Activity 在 app 模块里，包名与应用 applicationId 一致。
+    intent.setClassName(activity, 'cn.shanghai.xiangshan.assetcollect.v1.WeChatScanActivity')
+    activity.startActivityForResult(intent, WECHAT_SCAN_REQUEST_CODE.toInt())
+    return true
+  } catch (error) {
+    pendingResult = null
+    pendingError = null
+    pendingCancel = null
+    onError('启动微信扫码页失败：' + error.toString())
+    return false
+  }
+  // #endif
+  // #ifndef APP-ANDROID
+  onError('当前平台不支持微信增强扫码')
+  return false
+  // #endif
+}
